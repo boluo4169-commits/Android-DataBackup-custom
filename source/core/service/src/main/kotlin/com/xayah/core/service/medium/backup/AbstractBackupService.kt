@@ -374,7 +374,7 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
         // 只有「复制」策略会产生历史版本；替换 / 跳过都没必要跑一次清理。
         if (mStrategy == MediaBackupStrategy.COPY) {
             val maxCount = sanitizeMaxPreserveMediaCount(mContext.readMaxPreserveMediaCount().first())
-            mMediaEntities.forEach { media ->
+            mMediaEntities.filter { it.isSuccess }.forEach { media ->
                 val m = media.mediaEntity
                 runCatching {
                     val versions = mMediaDao.query(OpType.RESTORE, m.name, mTaskEntity.cloud, mTaskEntity.backupDir)

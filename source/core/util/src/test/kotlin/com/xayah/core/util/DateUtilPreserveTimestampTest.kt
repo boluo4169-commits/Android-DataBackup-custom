@@ -49,4 +49,14 @@ class DateUtilPreserveTimestampTest {
     fun nextPreserveTimestamp_fallsBackForLegacyLength() {
         assertEquals(1762764000001L, DateUtil.nextPreserveTimestamp(1762764000000L))
     }
+
+    @Test
+    fun parsePreserveTimestampToMillis_normalizesMixedFormats() {
+        val ms13 = 1762764000000L // 2025-11-10 UTC
+        val fourteenEarlier = DateUtil.parsePreserveTimestampToMillis(20240101120000L)
+        val twelveEarlier = DateUtil.parsePreserveTimestampToMillis(202401011100L)
+        assertTrue(ms13 > fourteenEarlier)
+        assertTrue(fourteenEarlier > twelveEarlier)
+        assertEquals(ms13, DateUtil.parsePreserveTimestampToMillis(ms13))
+    }
 }

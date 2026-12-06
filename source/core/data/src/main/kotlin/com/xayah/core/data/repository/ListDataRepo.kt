@@ -97,6 +97,11 @@ class ListDataRepo @Inject constructor(
             }
         }
     }
+
+    /** Returns true when the current initialized source has zero database entries. */
+    suspend fun isCurrentListEmpty(): Boolean = withTimeoutOrNull(2_000) {
+        total.first() == 0L
+    } ?: false
     private lateinit var isUpdating: Flow<Boolean>
     private lateinit var labels: MutableStateFlow<Set<String>>
 

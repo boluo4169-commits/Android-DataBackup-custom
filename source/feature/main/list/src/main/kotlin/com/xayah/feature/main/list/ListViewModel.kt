@@ -75,49 +75,27 @@ class ListViewModel @Inject constructor(
         started = SharingStarted.WhileSubscribed(5_000),
     )
 
+    /** Tracks whether this ViewModel already triggered a first-time empty-source scan. */
+    private var initialEmptyScanTriggered = false
+
     fun onResume() {
         viewModelScope.launchOnDefault {
-            when (uiState.value) {
-                is Success.Apps -> {
-                    when (opType) {
-                        OpType.BACKUP -> {
-                            val state = uiState.value.castTo<Success.Apps>()
-                            if (state.isUpdating.not()) {
-                                WorkManagerInitializer.fastInitializeAndUpdateApps(context)
-                            }
-                        }
+            // Scan once automatically only when the current source has zero DB records;
+            // skip periodic auto-refresh on resume once populated to avoid UI lag and counter flicker.
+            val currentState = uiState.value as? Success
+            if (initialEmptyScanTriggered.not() && currentState?.isUpdating != true && listDataRepo.isCurrentListEmpty()) {
+                initialEmptyScanTriggered = true
+                when (target) {
+                    Target.Apps -> when (opType) {
+                        OpType.BACKUP -> WorkManagerInitializer.fastInitializeAndUpdateApps(context)
+                        OpType.RESTORE -> WorkManagerInitializer.loadAppBackups(context, cloudName, backupDir)
+                    }
 
-                        OpType.RESTORE -> {
-                            // 恢复页进入时按当前备份源自动扫一次清单：此前这里留空，
-                            // 用户必须手点右上角「刷新」才能看到云端备份的应用。
-                            val state = uiState.value.castTo<Success.Apps>()
-                            if (state.isUpdating.not()) {
-                                WorkManagerInitializer.loadAppBackups(context, cloudName, backupDir)
-                            }
-                        }
+                    Target.Files -> when (opType) {
+                        OpType.BACKUP -> WorkManagerInitializer.fastInitializeAndUpdateFiles(context)
+                        OpType.RESTORE -> WorkManagerInitializer.loadFileBackups(context, cloudName, backupDir)
                     }
                 }
-
-                is Success.Files -> {
-                    when (opType) {
-                        OpType.BACKUP -> {
-                            val state = uiState.value.castTo<Success.Files>()
-                            if (state.isUpdating.not()) {
-                                WorkManagerInitializer.fastInitializeAndUpdateFiles(context)
-                            }
-                        }
-
-                        OpType.RESTORE -> {
-                            // 同应用侧：恢复页进入时按当前备份源自动扫一次文件清单。
-                            val state = uiState.value.castTo<Success.Files>()
-                            if (state.isUpdating.not()) {
-                                WorkManagerInitializer.loadFileBackups(context, cloudName, backupDir)
-                            }
-                        }
-                    }
-                }
-
-                else -> {}
             }
             // "默认全量备份"开关：进入备份页时自动 selectAll 所有应用/文件。
             // 关闭开关时此调用直接 return，不动用户已选。

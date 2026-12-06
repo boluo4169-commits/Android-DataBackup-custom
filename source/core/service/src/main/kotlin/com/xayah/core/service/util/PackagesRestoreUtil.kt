@@ -518,8 +518,11 @@ class PackagesRestoreUtil @Inject constructor(
                                 }
                             }
                         } else if (it.op != AppOpsManagerHidden.OP_NONE) {
-                            // �?runtime 的纯 appop（无对应 runtime 权限），恢复备份�?mode
-                            rootService.setOpsMode(it.op, uid, packageName, it.mode)
+                            // Non-runtime pure appop: only restore mode when explicitly recorded,
+                            // avoiding overwriting unset default appops with MODE_IGNORED (upstream #450).
+                            it.mode?.also { mode ->
+                                rootService.setOpsMode(it.op, uid, packageName, mode)
+                            }
                         }
                     }
                 }

@@ -3,7 +3,6 @@ package com.xayah.core.rootservice.impl
 import android.annotation.TargetApi
 import android.app.ActivityManagerHidden
 import android.app.ActivityThread
-import android.app.AppOpsManager
 import android.app.AppOpsManagerHidden
 import android.app.usage.StorageStatsManager
 import android.content.Context
@@ -529,19 +528,23 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         val packageName = packageInfo.packageName
         val requestedPermissions = packageInfo.requestedPermissions?.toList() ?: listOf()
         val requestedPermissionsFlags = packageInfo.requestedPermissionsFlags?.toList() ?: listOf()
-        val ops = runCatching {
-            appOpsManager.getOpsForPackage(uid, packageName, null).getOrNull(0)?.ops?.associate {
-                it.op to it.mode
-            }
-        }.getOrNull()
+        val ops = if (uid != -1) {
+            runCatching {
+                appOpsManager.getOpsForPackage(uid, packageName, null)?.firstOrNull()?.ops?.associate {
+                    it.op to it.mode
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
         requestedPermissions.forEachIndexed { i, name ->
             runCatching {
                 val permissionInfo = getCachedPermissionInfo(name) ?: return@runCatching
                 val protection = PermissionInfoCompat.getProtection(permissionInfo)
                 val protectionFlags = PermissionInfoCompat.getProtectionFlags(permissionInfo)
-                val isGranted = (requestedPermissionsFlags[i] and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
+                val isGranted = ((requestedPermissionsFlags.getOrNull(i) ?: 0) and PackageInfo.REQUESTED_PERMISSION_GRANTED) != 0
                 val op = getCachedOpCode(name)
-                val mode = ops?.get(op) ?: AppOpsManager.MODE_IGNORED
+                val mode = if (op != AppOpsManagerHidden.OP_NONE) ops?.get(op) else null
                 if ((op != AppOpsManagerHidden.OP_NONE)
                     || (protection == PermissionInfo.PROTECTION_DANGEROUS || (protectionFlags and PermissionInfo.PROTECTION_FLAG_DEVELOPMENT) != 0)
                 ) {

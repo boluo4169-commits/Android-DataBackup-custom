@@ -241,7 +241,7 @@ fun PageRestoreSettings() {
                 Selectable(
                     enabled = fixing.not(),
                     title = stringResource(id = R.string.fix_ownership_run),
-                    desc = stringResource(id = R.string.fix_ownership_run_desc),
+                    value = stringResource(id = R.string.fix_ownership_run_desc),
                     current = if (fixing) {
                         context.getString(R.string.fix_ownership_running)
                     } else {
@@ -285,16 +285,18 @@ fun PageRestoreSettings() {
                     key = KeyClearDeviceFingerprint,
                     defValue = false,
                     title = stringResource(id = R.string.clear_device_fingerprint),
-                    checkedText = stringResource(id = R.string.clear_device_fingerprint_desc),
-                    titleTrailingContent = {
+                    titleBottomContent = {
                         LabelMediumText(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(SizeTokens.Level4))
                                 .background(ThemedColorSchemeKeyTokens.PrimaryContainer.value)
                                 .padding(horizontal = SizeTokens.Level8, vertical = SizeTokens.Level2),
-                            text = stringResource(id = R.string.experimental),
+                            text = "(${stringResource(id = R.string.experimental)})",
                             color = ThemedColorSchemeKeyTokens.OnPrimaryContainer.value,
                         )
+                    },
+                    checkedText = stringResource(id = R.string.clear_device_fingerprint_desc),
+                    titleTrailingContent = {
                         Icon(
                             imageVector = Icons.Outlined.Info,
                             contentDescription = null,

@@ -18,10 +18,10 @@ data class ChangelogVersion(
 /** 打包进 assets 的更新日志文件名（构建期由 Gradle 从仓库根 CHANGELOG.md 拷入） */
 const val CHANGELOG_ASSET = "CHANGELOG.md"
 
-private val VERSION_REGEX = Regex("""^##\s+v?([0-9][0-9A-Za-z.\-_]*)\s*(?:[（(]\s*([^）)]*?)\s*[）)])?\s*$""")
-private val SECTION_REGEX = Regex("""^###+\s+(.+?)\s*$""")
-private val ITEM_REGEX = Regex("""^[-*]\s+(.+?)\s*$""")
-private val RULE_REGEX = Regex("""^([-*_]\s*){3,}$""")
+private val VERSION_REGEX = Regex("^##\\s+v?([0-9][0-9A-Za-z.\\-_]*(?:\\s*/\\s*v?[0-9][0-9A-Za-z.\\-_]*)?)\\s*(?:[（(]\\s*([^）)]*?)\\s*[）)])?\\s*$")
+private val SECTION_REGEX = Regex("^###+\\s+(.+?)\\s*$")
+private val ITEM_REGEX = Regex("^[-*]\\s+(.+?)\\s*$")
+private val RULE_REGEX = Regex("^([-_*]\\s*){3,}$")
 
 /**
  * 解析 CHANGELOG.md 文本。
@@ -56,9 +56,8 @@ fun parseChangelog(markdown: String): List<ChangelogVersion> {
     var inComment = false
 
     fun flushSection() {
-        val title = sectionTitle ?: return
         if (items.isEmpty()) return
-        sections += ChangelogSection(title = title, items = items.toList())
+        sections += ChangelogSection(title = sectionTitle.orEmpty(), items = items.toList())
         items = mutableListOf()
     }
 
@@ -107,7 +106,7 @@ fun parseChangelog(markdown: String): List<ChangelogVersion> {
         val versionMatch = VERSION_REGEX.find(line)
         if (versionMatch != null) {
             flushVersion()
-            version = versionMatch.groupValues[1]
+            version = versionMatch.groupValues[1].trim()
             date = versionMatch.groupValues.getOrNull(2).orEmpty().trim()
             return@forEach
         }

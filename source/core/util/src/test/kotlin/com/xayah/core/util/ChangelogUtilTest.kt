@@ -165,4 +165,19 @@ class ChangelogUtilTest {
         assertEquals("版本 1.0。说明", items[1])
         assertEquals("word next", items[2])
     }
+
+    @Test
+    fun `parses slash-combined versions and sectionless items`() {
+        val md = """
+            ## v3.3.1 / v3.3.0 (2026-08-18)
+
+            - Direct note without section header.
+        """.trimIndent()
+        val parsed = parseChangelog(md)
+        assertEquals(1, parsed.size)
+        assertEquals("3.3.1 / v3.3.0", parsed[0].version)
+        assertEquals("2026-08-18", parsed[0].date)
+        assertEquals("", parsed[0].sections.single().title)
+        assertEquals("Direct note without section header.", parsed[0].sections.single().items.single())
+    }
 }

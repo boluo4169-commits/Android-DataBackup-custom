@@ -273,7 +273,7 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                     val existingMain = mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, 0L, p.indexInfo.compressionType, mTaskEntity.cloud, mTaskEntity.backupDir)
                     if (existingMain != null) {
                         val mainDir = resolveMainBackupDir(existingMain)
-                        val unchanged = mainDir != null && runCatching { mPackagesBackupUtil.allTypesUnchanged(p, decisions, mainDir) }.getOrDefault(false)
+                        val unchanged = mainDir != null && mainDir == dstDir && runCatching { mPackagesBackupUtil.allTypesUnchanged(p, decisions, mainDir) }.getOrDefault(false)
                         if (unchanged.not()) refDir = archiveMainBackup(existingMain)
                         log { "Preserve: allTypesUnchanged=$unchanged, reuse source=$refDir" }
                     }
@@ -285,6 +285,15 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                 }
 
                 var restoreEntity = mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, p.preserveId, p.indexInfo.compressionType, mTaskEntity.cloud, mTaskEntity.backupDir)
+                val legacyDir = "${mAppsDir}/${p.legacyArchivesRelativeDir}"
+                // Migrate legacy package-only directory into dstDir when incremental is active so prior archives are preserved
+                if (preserveBackups.not() && mIncrementalEnabled && legacyDir != dstDir && mRootService.exists(dstDir).not() && mRootService.exists(legacyDir)) {
+                    val dstParent = dstDir.substringBeforeLast('/')
+                    mRootService.mkdirs(dstParent)
+                    if (mRootService.renameTo(legacyDir, dstDir)) {
+                        mRootService.clearEmptyDirectoriesRecursively("${mAppsDir}/${p.packageName}")
+                    }
+                }
                 mRootService.mkdirs(dstDir)
                 if (onAppDirCreated(archivesRelativeDir = resolveArchiveRelativeDir(p))) {
                     backup(type = DataType.PACKAGE_APK, p = p, r = restoreEntity, t = pkg, dstDir = dstDir, ctx = ctx)
@@ -308,6 +317,11 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                         val configDst = PathUtil.getPackageRestoreConfigDst(dstDir = dstDir)
                         mRootService.writeJson(data = restoreEntity, dst = configDst)
                         onConfigSaved(path = configDst, archivesRelativeDir = resolveArchiveRelativeDir(p))
+                        // Remove obsolete legacy package-only main backup directory once the labeled main backup succeeds
+                        if (legacyDir != dstDir && mRootService.exists(legacyDir)) {
+                            mRootService.deleteRecursively(legacyDir)
+                            mRootService.clearEmptyDirectoriesRecursively("${mAppsDir}/${p.packageName}")
+                        }
                         mPackageDao.upsert(restoreEntity)
                         mPackageDao.upsert(cleanP)
                         pkg.update(packageEntity = cleanP)
@@ -424,11 +438,20 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
         // 保留历史备份：清理超出最大版本数的旧版本
         if (mContext.readPreserveBackups().first()) {
             val maxPreserveCount = mContext.readMaxPreserveCount().first().coerceAtLeast(1)
-            mPkgEntities.forEach { pkg ->
+            mPkgEntities.filter { it.isSuccess }.forEach { pkg ->
                 val p = pkg.packageEntity
                 runCatching {
                     val allVersions = mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, mTaskEntity.cloud, mTaskEntity.backupDir)
-                    val preserved = allVersions.filter { it.preserveId != 0L }.sortedByDescending { it.preserveId }
+                    val preserved = allVersions
+                        .filter { it.preserveId != 0L }
+                        .sortedWith(
+                            compareByDescending<PackageEntity> {
+                                it.extraInfo.lastBackupTime.takeIf { t -> t != 0L }
+                                    ?: DateUtil.parsePreserveTimestampToMillis(it.preserveId)
+                            }.thenByDescending {
+                                DateUtil.parsePreserveTimestampToMillis(it.preserveId)
+                            }
+                        )
                     if (preserved.size > maxPreserveCount) {
                         preserved.drop(maxPreserveCount).forEach { old ->
                             log { "Cleaning old preserved backup: ${old.archivesRelativeDir}" }

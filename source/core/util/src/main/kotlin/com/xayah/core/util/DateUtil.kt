@@ -63,6 +63,19 @@ object DateUtil {
     }.getOrDefault(preserveId.toString())
 
     /**
+     * Normalize [preserveId] (14-digit yyyyMMddHHmmss, 12-digit yyyyMMddHHmm, or 13-digit epoch millis)
+     * into epoch milliseconds so timestamps from different formats compare accurately.
+     */
+    fun parsePreserveTimestampToMillis(preserveId: Long): Long = runCatching {
+        val s = preserveId.toString()
+        when (s.length) {
+            14 -> SimpleDateFormat("yyyyMMddHHmmss", Locale.US).parse(s)?.time ?: preserveId
+            12 -> SimpleDateFormat("yyyyMMddHHmm", Locale.US).parse(s)?.time ?: preserveId
+            else -> preserveId
+        }
+    }.getOrDefault(preserveId)
+
+    /**
      * Format given [timestamp] as date.
      */
     fun formatTimestamp(timestamp: Long?, pattern: String = PATTERN_DEFAULT): String = runCatching {

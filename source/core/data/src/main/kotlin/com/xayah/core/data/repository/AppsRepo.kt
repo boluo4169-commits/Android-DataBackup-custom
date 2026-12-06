@@ -159,7 +159,14 @@ class AppsRepo @Inject constructor(
                 val indexMap = list.groupBy { it.packageName to it.userId }
                     .flatMap { (_, entities) ->
                         entities.filter { it.preserveId != 0L }
-                            .sortedByDescending { it.extraInfo.lastBackupTime }
+                            .sortedWith(
+                                compareByDescending<PackageEntity> {
+                                    it.extraInfo.lastBackupTime.takeIf { t -> t != 0L }
+                                        ?: DateUtil.parsePreserveTimestampToMillis(it.preserveId)
+                                }.thenByDescending {
+                                    DateUtil.parsePreserveTimestampToMillis(it.preserveId)
+                                }
+                            )
                             .mapIndexed { index, entity -> entity.id to (index + 1) }
                     }
                     .toMap()

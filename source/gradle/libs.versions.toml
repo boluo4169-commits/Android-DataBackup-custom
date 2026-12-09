@@ -4,9 +4,9 @@ compileSdk = "37"
 minSdk = "24"
 targetSdk = "37"
 # __(API)____(version)_(abi)
-versionCode = "3616120"
-versionCodeAlpha = "60"
-versionName = "3.16.0"
+versionCode = "3616130"
+versionCodeAlpha = "61"
+versionName = "3.16.1"
 
 # libraries
 accompanist = "0.30.1"

@@ -2,7 +2,7 @@
 
 本文件记录定制版相对原版 [XayahSuSuSu/Android-DataBackup](https://github.com/XayahSuSuSu/Android-DataBackup) 的改动。
 
-## 待发布
+## v3.16.1（2026-12-09）
 
 ### 修复
 

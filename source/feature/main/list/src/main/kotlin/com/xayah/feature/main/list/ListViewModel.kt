@@ -5,6 +5,8 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.navigation.NavHostController
+import com.xayah.core.data.repository.AppsRepo
+import com.xayah.core.data.repository.FilesRepo
 import com.xayah.core.data.repository.ListData
 import com.xayah.core.data.repository.ListDataRepo
 import com.xayah.core.hiddenapi.castTo
@@ -33,6 +35,8 @@ class ListViewModel @Inject constructor(
     @ApplicationContext private val context: Context,
     savedStateHandle: SavedStateHandle,
     private val listDataRepo: ListDataRepo,
+    private val appsRepo: AppsRepo,
+    private val filesRepo: FilesRepo,
 ) : ViewModel() {
     private val target: Target = Target.valueOf(savedStateHandle.get<String>(MainRoutes.ARG_TARGET)!!.decodeURL().trim())
     private val opType: OpType = OpType.of(savedStateHandle.get<String>(MainRoutes.ARG_OP_TYPE)?.decodeURL()?.trim())
@@ -88,10 +92,13 @@ class ListViewModel @Inject constructor(
                         }
 
                         OpType.RESTORE -> {
-                            // 恢复页进入时按当前备份源自动扫一次清单：此前这里留空，
-                            // 用户必须手点右上角「刷新」才能看到云端备份的应用。
+                            // 恢复页进入时只在「当前源还没有任何记录」时自动扫一次。
+                            // 此前这里每次 resume 都无条件重扫：云端备份上千条时单次扫描要十几分钟
+                            // （每条 configs.json 都要下载、末尾还要逐条 exists 双探测），
+                            // 于是每次进出恢复页都在重扫，既拖慢页面也把内存顶满（主线程卡在 GC）。
+                            // 已有清单时交给右上角「刷新」，用户想看新备份就手点一次。
                             val state = uiState.value.castTo<Success.Apps>()
-                            if (state.isUpdating.not()) {
+                            if (state.isUpdating.not() && appsRepo.hasRestoreRecords(cloudName, backupDir).not()) {
                                 WorkManagerInitializer.loadAppBackups(context, cloudName, backupDir)
                             }
                         }
@@ -108,9 +115,9 @@ class ListViewModel @Inject constructor(
                         }
 
                         OpType.RESTORE -> {
-                            // 同应用侧：恢复页进入时按当前备份源自动扫一次文件清单。
+                            // 同应用侧：只在当前源还没有文件记录时自动扫一次，已有清单交给手动「刷新」。
                             val state = uiState.value.castTo<Success.Files>()
-                            if (state.isUpdating.not()) {
+                            if (state.isUpdating.not() && filesRepo.hasRestoreRecords(cloudName, backupDir).not()) {
                                 WorkManagerInitializer.loadFileBackups(context, cloudName, backupDir)
                             }
                         }

@@ -9,6 +9,7 @@ Original idea by Coolapk @喵脆角12448, refactored by boluo4169-commits (Coola
 Usage:
     DataBackupFTPServer.exe                        启动图形界面
     DataBackupFTPServer.exe <user> <pass> <dir>    以这些值预填界面
+    DataBackupFTPServer.exe --lang=en|zh           指定界面语言（默认跟随系统）
     DataBackupFTPServer.exe --diagnose [--backup-dir=<路径>]   无界面生成诊断包
     DataBackupFTPServer.exe --exit-after-selftest <user> <pass> <dir>  无界面自检（CI 冒烟）
 """
@@ -21,8 +22,16 @@ import threading
 import webbrowser
 
 import ftp_core
+import i18n
+from i18n import tr
 
-APP_TITLE = "DataBackup Companion — FTP 数据服务器 %s" % ftp_core.COMPANION_VERSION
+APP_TITLE_TEMPLATE = "DataBackup Companion — FTP 数据服务器 %s"
+
+
+def app_title():
+    return tr(APP_TITLE_TEMPLATE) % ftp_core.COMPANION_VERSION
+
+
 LOG_MAX_LINES = 800
 
 # 浅/深两套配色（零依赖：ttk 用 clam 主题 + 手工配色，tk.Text 单独设色）
@@ -55,6 +64,20 @@ def attach_parent_console():
         pass
 
 
+def force_utf8_stdio():
+    """Redirected stdout/stderr default to the ANSI code page; make them UTF-8.
+
+    Without this, headless Chinese output (--diagnose / --exit-after-selftest) is
+    silently dropped on an English Windows console because cp1252 cannot encode it.
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            if stream is not None:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
 def out(text=""):
     """无界面模式的输出（无控制台时静默丢弃，不影响退出码）；同时落盘供诊断包回溯"""
     try:
@@ -63,7 +86,7 @@ def out(text=""):
     except Exception:
         pass
     try:
-        ftp_core.log_to_file(text, tag="[无头]")
+        ftp_core.log_to_file(text, tag=tr("[无头]"))
     except Exception:
         pass
 
@@ -78,17 +101,17 @@ def headless_diagnose(backup_dir, port):
             user="", backup_dir=backup_dir, port=port
         )
     except Exception as e:
-        out("[诊断] 写入诊断包失败: %s" % e)
+        out(tr("[诊断] 写入诊断包失败: %s") % e)
         return 1
     out("=" * 56)
-    out("[诊断] 完成")
-    out("  诊断包: %s" % zip_path)
-    out("  异常数: %d" % len(anomalies))
+    out(tr("[诊断] 完成"))
+    out(tr("  诊断包: %s") % zip_path)
+    out(tr("  异常数: %d") % len(anomalies))
     for a in anomalies[:20]:
         out("    x %s" % a)
     if len(anomalies) > 20:
-        out("    ... 共 %d 条，详见 integrity_check.txt" % len(anomalies))
-    out("  请将该 zip 发给维护者，配合手机端「导出日志」使用。")
+        out(tr("    ... 共 %d 条，详见 integrity_check.txt") % len(anomalies))
+    out(tr("  请将该 zip 发给维护者，配合手机端「导出日志」使用。"))
     out("=" * 56)
     return 0
 
@@ -97,11 +120,11 @@ def headless_selftest(user, password, backup_dir, port):
     """CI 冒烟：起服务 → 回环自检 → 退出（0 通过 / 2 失败 / 1 启动失败）"""
     service = ftp_core.FtpService(on_log=lambda m: out(m))
     ok, msg = service.start(user, password, backup_dir, port)
-    out("  启动     : %s" % msg)
+    out(tr("  启动     : %s") % msg)
     if not ok:
         return 1
     passed = ftp_core.run_selftest(user, password, port)
-    out("  自检测试 : %s" % ("通过" if passed else "失败"))
+    out(tr("  自检测试 : %s") % (tr("通过") if passed else tr("失败")))
     out("=" * 64)
     service.stop()
     return 0 if passed else 2
@@ -111,11 +134,19 @@ def headless_selftest(user, password, backup_dir, port):
 # 图形界面
 # ---------------------------------------------------------------------------
 
-def main_gui(preset_user="", preset_password="", preset_dir=""):
+def main_gui(preset_user="", preset_password="", preset_dir="", lang=None):
     import tkinter as tk
     from tkinter import filedialog, messagebox, scrolledtext, ttk
 
     cfg = ftp_core.load_config()
+    # Language precedence: --lang > DATABACKUP_LANG > saved config > system UI language.
+    # main() already set the CLI/env value; only fall back to the saved config when
+    # neither was supplied, so an explicit flag always wins. "auto" (empty config)
+    # stays auto across restarts; only an explicit choice is persisted.
+    explicit_lang = lang or os.environ.get("DATABACKUP_LANG")
+    if not explicit_lang:
+        i18n.set_language(cfg.get("lang") or None)
+    save_lang = i18n.normalize(explicit_lang) or cfg.get("lang", "")
     user0 = preset_user or cfg["user"]
     password0 = preset_password or cfg["password"]
     dir0 = preset_dir or cfg["backup_dir"]
@@ -134,7 +165,7 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
     )
 
     root = tk.Tk()
-    root.title(APP_TITLE)
+    root.title(app_title())
     root.geometry("760x600")
     root.minsize(680, 540)
 
@@ -142,13 +173,13 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
     top = ttk.Frame(root)
     top.pack(fill=tk.X, padx=12, pady=(12, 6))
 
-    status_var = tk.StringVar(value="● 未启动")
+    status_var = tk.StringVar(value=tr("● 未启动"))
     status_label = ttk.Label(top, textvariable=status_var)
     status_label.pack(side=tk.LEFT)
 
-    stop_button = ttk.Button(top, text="停止", width=10, state=tk.DISABLED)
+    stop_button = ttk.Button(top, text=tr("停止"), width=10, state=tk.DISABLED)
     stop_button.pack(side=tk.RIGHT, padx=(8, 0))
-    start_button = ttk.Button(top, text="开启", width=10)
+    start_button = ttk.Button(top, text=tr("开启"), width=10)
     start_button.pack(side=tk.RIGHT)
 
     # ---------- 表单 ----------
@@ -165,15 +196,15 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
         holder.grid(row=row * 2 + 1, column=col, sticky=tk.EW, padx=(0, 8), pady=(0, 6))
         return holder
 
-    user_holder = labeled(form, "用户名", 0, 0)
+    user_holder = labeled(form, tr("用户名"), 0, 0)
     user_var = tk.StringVar(value=user0)
     ttk.Entry(user_holder, textvariable=user_var).pack(fill=tk.X)
 
-    port_holder = labeled(form, "监听端口", 0, 1)
+    port_holder = labeled(form, tr("监听端口"), 0, 1)
     port_var = tk.StringVar(value=str(port0))
     ttk.Entry(port_holder, textvariable=port_var).pack(fill=tk.X)
 
-    pass_holder = labeled(form, "密码（手机端需填写此密码）", 1, 0)
+    pass_holder = labeled(form, tr("密码（手机端需填写此密码）"), 1, 0)
     pass_row = ttk.Frame(pass_holder)
     pass_row.pack(fill=tk.X)
     pass_var = tk.StringVar(value=password0)
@@ -185,12 +216,12 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
         pass_var.set(ftp_core.gen_password())
         entry.configure(show="")
 
-    ttk.Button(pass_row, text="随机", width=6, command=random_password).pack(side=tk.RIGHT)
-    ttk.Button(pass_row, text="显示", width=6, command=toggle_password).pack(side=tk.RIGHT, padx=(0, 4))
+    ttk.Button(pass_row, text=tr("随机"), width=6, command=random_password).pack(side=tk.RIGHT)
+    ttk.Button(pass_row, text=tr("显示"), width=6, command=toggle_password).pack(side=tk.RIGHT, padx=(0, 4))
     entry = ttk.Entry(pass_row, textvariable=pass_var, show="*")
     entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
 
-    dir_holder = labeled(form, "备份保存目录（备份直接落在电脑硬盘）", 1, 1)
+    dir_holder = labeled(form, tr("备份保存目录（备份直接落在电脑硬盘）"), 1, 1)
     dir_row = ttk.Frame(dir_holder)
     dir_row.pack(fill=tk.X)
     dir_var = tk.StringVar(value=dir0)
@@ -198,14 +229,14 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
     dir_box.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
 
     def pick_dir():
-        path = filedialog.askdirectory(title="选择备份保存目录", initialdir=dir_var.get() or None)
+        path = filedialog.askdirectory(title=tr("选择备份保存目录"), initialdir=dir_var.get() or None)
         if path:
             dir_var.set(os.path.normpath(path))
 
-    ttk.Button(dir_row, text="浏览", width=6, command=pick_dir).pack(side=tk.RIGHT)
+    ttk.Button(dir_row, text=tr("浏览"), width=6, command=pick_dir).pack(side=tk.RIGHT)
 
     # ---------- 连接信息卡片 ----------
-    card_box = ttk.LabelFrame(root, text="手机端照此填写（DataBackup → 云备份 → FTP）")
+    card_box = ttk.LabelFrame(root, text=tr("手机端照此填写（DataBackup → 云备份 → FTP）"))
     card_box.pack(fill=tk.X, padx=12, pady=(6, 0))
 
     card_text = tk.Text(card_box, height=6, wrap=tk.NONE, font=("Consolas", 9))
@@ -235,13 +266,13 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
             return
         root.clipboard_clear()
         root.clipboard_append(text)
-        log("[界面] 连接信息已复制到剪贴板")
+        log(tr("[界面] 连接信息已复制到剪贴板"))
 
-    ttk.Button(card_buttons, text="复制全部", command=copy_card).pack(side=tk.LEFT)
-    ttk.Button(card_buttons, text="刷新地址", command=refresh_card).pack(side=tk.LEFT, padx=(6, 0))
+    ttk.Button(card_buttons, text=tr("复制全部"), command=copy_card).pack(side=tk.LEFT)
+    ttk.Button(card_buttons, text=tr("刷新地址"), command=refresh_card).pack(side=tk.LEFT, padx=(6, 0))
 
     # ---------- 日志 ----------
-    log_box = ttk.LabelFrame(root, text="运行日志")
+    log_box = ttk.LabelFrame(root, text=tr("运行日志"))
     log_box.pack(fill=tk.BOTH, expand=True, padx=12, pady=(8, 0))
     log_widget = scrolledtext.ScrolledText(log_box, height=10, wrap=tk.WORD, font=("Consolas", 9))
     log_widget.pack(fill=tk.BOTH, expand=True, padx=8, pady=6)
@@ -273,35 +304,35 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
             return
         root.clipboard_clear()
         root.clipboard_append(selected)
-        log("[界面] 日志已复制（%d 行）" % len(selected.strip().splitlines()))
+        log(tr("[界面] 日志已复制（%d 行）") % len(selected.strip().splitlines()))
 
     def log_clear():
         log_widget.configure(state=tk.NORMAL)
         log_widget.delete("1.0", tk.END)
         log_widget.configure(state=tk.DISABLED)
-        log("[界面] 日志已清空（磁盘日志仍保留在 %s）" % ftp_core.log_dir())
+        log(tr("[界面] 日志已清空（磁盘日志仍保留在 %s）") % ftp_core.log_dir())
 
     def log_save():
         from tkinter import filedialog
 
-        default = "DataBackup_日志_%s.txt" % datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        default = tr("DataBackup_日志_%s.txt") % datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
         path = filedialog.asksaveasfilename(
-            title="保存运行日志", defaultextension=".txt", initialfile=default
+            title=tr("保存运行日志"), defaultextension=".txt", initialfile=default
         )
         if not path:
             return
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write(log_widget.get("1.0", tk.END))
-            log("[界面] 日志已保存: %s" % path)
+            log(tr("[界面] 日志已保存: %s") % path)
         except Exception as e:
-            messagebox.showerror("保存失败", str(e))
+            messagebox.showerror(tr("保存失败"), str(e))
 
     log_menu = tk.Menu(root, tearoff=0)
-    log_menu.add_command(label="复制选中（未选中则复制全部）", command=log_copy)
-    log_menu.add_command(label="保存到文件…", command=log_save)
+    log_menu.add_command(label=tr("复制选中（未选中则复制全部）"), command=log_copy)
+    log_menu.add_command(label=tr("保存到文件…"), command=log_save)
     log_menu.add_separator()
-    log_menu.add_command(label="清空日志区", command=log_clear)
+    log_menu.add_command(label=tr("清空日志区"), command=log_clear)
 
     def popup_log_menu(event):
         try:
@@ -318,16 +349,16 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
     def open_backup_dir():
         path = dir_var.get().strip()
         if not path or not os.path.isdir(path):
-            messagebox.showwarning("提示", "目录不存在：%s" % path)
+            messagebox.showwarning(tr("提示"), tr("目录不存在：%s") % path)
             return
         try:
             os.startfile(path)  # type: ignore[attr-defined]
         except Exception as e:
-            messagebox.showerror("打开失败", str(e))
+            messagebox.showerror(tr("打开失败"), str(e))
 
     def make_diagnose():
         path = dir_var.get().strip() or ftp_core.default_backup_dir()
-        log("[诊断] 正在收集环境与文件信息...")
+        log(tr("[诊断] 正在收集环境与文件信息..."))
 
         def work():
             try:
@@ -339,41 +370,41 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
                     password=pass_var.get(),
                     theme=theme_name,
                 )
-                log_queue.put("[诊断] 诊断包已生成: %s（异常 %d 条）" % (zip_path, len(anomalies)))
+                log_queue.put(tr("[诊断] 诊断包已生成: %s（异常 %d 条）") % (zip_path, len(anomalies)))
                 for a in anomalies[:10]:
                     log_queue.put("  x %s" % a)
                 # 生成完顺手问一句要不要打开所在文件夹：用户要的就是把它发给我们
                 folder = os.path.dirname(os.path.abspath(zip_path))
                 if messagebox.askyesno(
-                    "诊断包已生成",
-                    "已生成：\n%s\n\n异常 %d 条\n\n是否打开所在文件夹？"
+                    tr("诊断包已生成"),
+                    tr("已生成：\n%s\n\n异常 %d 条\n\n是否打开所在文件夹？")
                     % (os.path.basename(zip_path), len(anomalies)),
                 ):
                     try:
                         os.startfile(folder)  # type: ignore[attr-defined]
                     except Exception as e:
-                        messagebox.showwarning("打开失败", str(e))
+                        messagebox.showwarning(tr("打开失败"), str(e))
             except Exception as e:
-                log_queue.put("[诊断] 生成失败: %s: %s" % (type(e).__name__, e))
+                log_queue.put(tr("[诊断] 生成失败: %s: %s") % (type(e).__name__, e))
 
         threading.Thread(target=work, daemon=True).start()
 
-    ttk.Button(bottom, text="生成诊断包", command=make_diagnose).pack(side=tk.LEFT)
-    ttk.Button(bottom, text="打开备份目录", command=open_backup_dir).pack(side=tk.LEFT, padx=(8, 0))
+    ttk.Button(bottom, text=tr("生成诊断包"), command=make_diagnose).pack(side=tk.LEFT)
+    ttk.Button(bottom, text=tr("打开备份目录"), command=open_backup_dir).pack(side=tk.LEFT, padx=(8, 0))
     ttk.Button(
         bottom,
-        text="项目主页",
+        text=tr("项目主页"),
         command=lambda: webbrowser.open(ftp_core.REPO_URL),
     ).pack(side=tk.LEFT, padx=(8, 0))
 
     # 主题切换用按钮而不是复选框：clam 的复选框选中字形是个「X」，深色下很扎眼，
     # 而且这个字形的颜色/形状在 ttk 里改不干净（2026-09-17 用户反馈）。按钮跟着界面其他按钮走，最省心。
-    theme_button = ttk.Button(bottom, text="切换到深色", width=12)
+    theme_button = ttk.Button(bottom, text=tr("切换到深色"), width=12)
     theme_button.pack(side=tk.LEFT, padx=(12, 0))
 
     ttk.Label(
         bottom,
-        text="FTP 为明文协议，仅限可信局域网内使用",
+        text=tr("FTP 为明文协议，仅限可信局域网内使用"),
     ).pack(side=tk.RIGHT)
 
     # ---------- 主题（零依赖：clam 主题 + 手工配色） ----------
@@ -449,12 +480,13 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
         nonlocal theme_name
         theme_name = "light" if theme_name == "dark" else "dark"
         apply_theme(theme_name)
-        theme_button.configure(text="切换到浅色" if theme_name == "dark" else "切换到深色")
-        log("[界面] 已切换到%s模式" % ("深色" if theme_name == "dark" else "浅色"))
+        theme_button.configure(text=tr("切换到浅色") if theme_name == "dark" else tr("切换到深色"))
+        log(tr("[界面] 已切换到%s模式") % (tr("深色") if theme_name == "dark" else tr("浅色")))
         try:
             ftp_core.save_config(
                 user_var.get().strip(), pass_var.get(), _current_port(),
                 dir_var.get().strip(), list(dir_box.cget("values")), theme_name,
+                save_lang,
             )
         except Exception:
             pass
@@ -481,13 +513,13 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
                         pass
 
         if running:
-            status_var.set("● 服务运行中")
+            status_var.set(tr("● 服务运行中"))
             status_label.configure(foreground=PALETTES[theme_name]["ok"])
             start_button.configure(state=tk.DISABLED)
             stop_button.configure(state=tk.NORMAL)
             set_enabled((user_holder, pass_holder, port_holder, dir_holder), False)
         else:
-            status_var.set("● 未启动")
+            status_var.set(tr("● 未启动"))
             status_label.configure(foreground=PALETTES[theme_name]["err"])
             start_button.configure(state=tk.NORMAL)
             stop_button.configure(state=tk.DISABLED)
@@ -513,24 +545,24 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
         if not ok:
             # 端口被占是最常见的启动失败原因 —— 提示里带上占用进程名，用户才知道该关谁
             hint = ftp_core.describe_port(port, False)
-            log("[服务] 启动失败: %s（端口 %d %s）" % (msg, port, hint))
+            log(tr("[服务] 启动失败: %s（端口 %d %s）") % (msg, port, hint))
             messagebox.showerror(
-                "无法启动", "%s\n\n端口 %d：%s" % (msg, port, hint)
+                tr("无法启动"), tr("%s\n\n端口 %d：%s") % (msg, port, hint)
             )
             return
-        log("[服务] %s" % msg)
+        log(tr("[服务] %s") % msg)
 
         remember_dir(path)
-        ftp_core.save_config(user, password, port, path, list(dir_box.cget("values")), theme_name)
+        ftp_core.save_config(user, password, port, path, list(dir_box.cget("values")), theme_name, save_lang)
         refresh_card()
         set_running(True)
 
         # 启动后自动回环自检（避免「看起来启动了但连不上」）
         def selftest():
             passed = ftp_core.run_selftest(user, password, port)
-            log_queue.put("[自检] %s" % ("通过（写入/列出/删除均正常）" if passed else "失败，请检查防火墙或杀毒软件"))
+            log_queue.put(tr("[自检] %s") % (tr("通过（写入/列出/删除均正常）") if passed else tr("失败，请检查防火墙或杀毒软件")))
             if not passed:
-                log_queue.put("[自检] 手机端若连不上：确认同一局域网、放行 python/本程序 的入站规则")
+                log_queue.put(tr("[自检] 手机端若连不上：确认同一局域网、放行 python/本程序 的入站规则"))
 
         threading.Thread(target=selftest, daemon=True).start()
 
@@ -553,7 +585,7 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
             if isinstance(item, tuple) and item[0] == "CONN":
                 count = item[1]
                 status_var.set(
-                    "● 服务运行中 · 当前连接 %d" % count if service.is_running else "● 未启动"
+                    tr("● 服务运行中 · 当前连接 %d") % count if service.is_running else tr("● 未启动")
                 )
                 continue
             log(item)
@@ -561,7 +593,7 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
 
     def on_close():
         if service.is_running and not messagebox.askyesno(
-            "退出", "FTP 服务正在运行，退出将停止服务。确定退出吗？"
+            tr("退出"), tr("FTP 服务正在运行，退出将停止服务。确定退出吗？")
         ):
             return
         service.stop()
@@ -575,6 +607,7 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
                     dir_var.get().strip(),
                     list(dir_box.cget("values")),
                     theme_name,
+                    save_lang,
                 )
             except Exception:
                 pass
@@ -585,14 +618,14 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
     # ---------- 初始状态 ----------
     if not ftp_core.dependency_ok():
         start_button.configure(state=tk.DISABLED)
-        log("[依赖] 未安装 pyftpdlib，请执行:  pip install pyftpdlib  （exe 版已内置，无需安装）")
+        log(tr("[依赖] 未安装 pyftpdlib，请执行:  pip install pyftpdlib  （exe 版已内置，无需安装）"))
     if ftp_core.port_in_use(_current_port()):
-        log("[提示] 端口 %d 已被占用，可能是其它 FTP 服务正在运行" % _current_port())
+        log(tr("[提示] 端口 %d 已被占用，可能是其它 FTP 服务正在运行") % _current_port())
     refresh_card()
     pump_log_queue()
     theme_button.configure(
         command=on_theme_toggle,
-        text="切换到浅色" if theme_name == "dark" else "切换到深色",
+        text=tr("切换到浅色") if theme_name == "dark" else tr("切换到深色"),
     )
     apply_theme(theme_name)
 
@@ -601,15 +634,15 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
         latest, newer = ftp_core.check_update()
         if newer:
             log_queue.put(
-                "[更新] 配套 DataBackup 已更新到 %s（本工具构建基于 %s），"
-                "最新配套工具请到项目 Releases 下载" % (latest, ftp_core.app_build_tag())
+                tr("[更新] 配套 DataBackup 已更新到 %s（本工具构建基于 %s），"
+                   "最新配套工具请到项目 Releases 下载") % (latest, ftp_core.app_build_tag())
             )
 
     threading.Thread(target=check_update_async, daemon=True).start()
 
     if preset_user or preset_password or preset_dir:
-        log("[界面] 已按命令行参数预填账号密码与目录")
-    log("[界面] 填好账号密码与目录后点「开启」；手机端按上方卡片填写")
+        log(tr("[界面] 已按命令行参数预填账号密码与目录"))
+    log(tr("[界面] 填好账号密码与目录后点「开启」；手机端按上方卡片填写"))
 
     root.mainloop()
     return 0
@@ -619,12 +652,21 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
 
 def main():
     attach_parent_console()
+    force_utf8_stdio()
 
     raw = sys.argv[1:]
     flags = [a for a in raw if a.startswith("--")]
     positional = [a for a in raw if not a.startswith("--")]
     while len(positional) < 3:
         positional.append("")
+
+    # --lang=en / --lang=zh (also honors DATABACKUP_LANG); the GUI falls back to
+    # the saved config when neither is given.
+    cli_lang = ""
+    for a in raw:
+        if a.startswith("--lang="):
+            cli_lang = a.split("=", 1)[1].strip()
+    i18n.set_language(cli_lang or None)
 
     user = positional[0].strip()
     password = positional[1]
@@ -651,14 +693,14 @@ def main():
         try:
             import tkinter  # noqa: F401
         except ImportError:
-            out("缺少依赖: 请执行  pip install pyftpdlib")
+            out(tr("缺少依赖: 请执行  pip install pyftpdlib"))
             sys.exit(1)
 
     try:
-        sys.exit(main_gui(user, password, backup_dir))
+        sys.exit(main_gui(user, password, backup_dir, cli_lang or None))
     except Exception as e:
         # GUI 起不来（无桌面环境等）时退回无界面自检，便于排查
-        out("[错误] 图形界面启动失败: %s" % e)
+        out(tr("[错误] 图形界面启动失败: %s") % e)
         sys.exit(1)
 
 

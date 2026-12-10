@@ -23,6 +23,9 @@ import threading
 import time
 import zipfile
 
+import i18n
+from i18n import tr
+
 try:
     from pyftpdlib.authorizers import DummyAuthorizer
     from pyftpdlib.handlers import FTPHandler
@@ -179,23 +182,27 @@ def port_owner(port):
                 name = csv.split(",")[0].strip('"')
         except Exception:
             pass
-        owners.append("%s (PID %s)" % (name or "未知进程", pid))
-    return "、".join(owners)
+        owners.append("%s (PID %s)" % (name or tr("未知进程"), pid))
+    return i18n.list_sep().join(owners)
 
 
 def describe_port(port, service_running=False):
     """端口状态的一句话描述，用于诊断报告"""
     if not port_in_use(port):
-        return "空闲"
+        return tr("空闲")
     owner = port_owner(port)
     if service_running:
-        return "已被占用（本工具服务运行中%s）" % ("；占用进程 %s" % owner if owner else "")
+        return tr("已被占用（本工具服务运行中%s）") % (
+            tr("；占用进程 %s") % owner if owner else ""
+        )
     if not owner:
-        return "已被占用（查不到占用进程，可能权限不足或已被其它 FTP 服务占）"
+        return tr("已被占用（查不到占用进程，可能权限不足或已被其它 FTP 服务占）")
     # 无头诊断（bat --diagnose）不知道自己是否在跑，占用的也是 python/pythonw 时无法断定
     if os.path.basename(owner.split(" ")[0]).lower().startswith("python"):
-        return "已被占用（占用进程 %s）—— 若界面显示「服务运行中」则属正常；否则可能是其它 FTP 软件，建议换端口" % owner
-    return "已被占用（占用进程 %s）—— 不是本工具，可能是其它 FTP 软件，建议换端口" % owner
+        return tr(
+            "已被占用（占用进程 %s）—— 若界面显示「服务运行中」则属正常；否则可能是其它 FTP 软件，建议换端口"
+        ) % owner
+    return tr("已被占用（占用进程 %s）—— 不是本工具，可能是其它 FTP 软件，建议换端口") % owner
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +216,7 @@ DEFAULT_CONFIG = {
     "backup_dir": "",
     "dir_history": [],
     "theme": "light",  # light / dark
+    "lang": "",  # "" = auto (system UI language), otherwise en / zh
 }
 THEMES = ("light", "dark")
 
@@ -235,6 +243,8 @@ def load_config():
                     cfg["dir_history"] = [d for d in hist if isinstance(d, str) and d]
                 if data.get("theme") in THEMES:
                     cfg["theme"] = data["theme"]
+                if i18n.normalize(data.get("lang")):
+                    cfg["lang"] = i18n.normalize(data["lang"])
         else:
             # 旧版 cred 文件（仅账号密码）迁移，首次保存后即写入新配置文件
             if os.path.exists(LEGACY_CRED_PATH):
@@ -252,7 +262,7 @@ def load_config():
     return cfg
 
 
-def save_config(user, password, port, backup_dir, dir_history=None, theme="light"):
+def save_config(user, password, port, backup_dir, dir_history=None, theme="light", lang=""):
     """保存配置（明文，仅限可信局域网场景；与旧版 cred 文件同口径）"""
     data = {
         "user": user,
@@ -261,6 +271,7 @@ def save_config(user, password, port, backup_dir, dir_history=None, theme="light
         "backup_dir": backup_dir,
         "dir_history": list(dir_history or [])[:10],
         "theme": theme if theme in THEMES else "light",
+        "lang": i18n.normalize(lang) or "",
     }
     try:
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
@@ -342,20 +353,20 @@ class FtpService:
                 if "completed=1" in text:
                     head, _, tail = text.partition(" completed=1 bytes=")
                     size = tail.split(" ", 1)[0] if tail else "?"
-                    verb = {"STOR": "上传完成", "RETR": "下载完成", "APPE": "追加完成"}.get(
-                        head.split(" ", 1)[0], "传输完成"
+                    verb = {"STOR": tr("上传完成"), "RETR": tr("下载完成"), "APPE": tr("追加完成")}.get(
+                        head.split(" ", 1)[0], tr("传输完成")
                     )
                     path = head.split(" ", 1)[1] if " " in head else head
-                    service._log("%s: %s（%s 字节）" % (verb, path, size))
+                    service._log(tr("%s: %s（%s 字节）") % (verb, path, size))
                     return
                 # 文件/目录类命令翻译成中文，其余（握手、编码、被动模式、退出等）不显示
                 for cmd, label in (
-                    ("DELE", "删除文件"),
-                    ("RMD", "删除目录"),
-                    ("MKD", "新建目录"),
-                    ("RNFR", "重命名"),
-                    ("RNTO", "重命名为"),
-                    ("CWD", "切换目录"),
+                    ("DELE", tr("删除文件")),
+                    ("RMD", tr("删除目录")),
+                    ("MKD", tr("新建目录")),
+                    ("RNFR", tr("重命名")),
+                    ("RNTO", tr("重命名为")),
+                    ("CWD", tr("切换目录")),
                 ):
                     if text.startswith(cmd + " "):
                         # pyftpdlib 的消息尾部会带 FTP 状态码（如 "DELE <path> 250"），去掉
@@ -366,19 +377,19 @@ class FtpService:
                         return
 
             def logerror(self, msg):
-                service._log("%s [错误] %s" % (_prefix(self), msg))
+                service._log(tr("%s [错误] %s") % (_prefix(self), msg))
 
             def on_login(self, username):
                 self._login_user = username or ""
                 # 手机端点「测试通信」就是连接 + 登录，走到这里即可确认链路通
-                service._log("通信正常: 账号 %s 登录成功（来自 %s）" % (username, self.remote_ip))
+                service._log(tr("通信正常: 账号 %s 登录成功（来自 %s）") % (username, self.remote_ip))
 
             def on_login_failed(self, username, password):
-                service._log("登录失败: 账号 %s（来自 %s）" % (username or "(空)", self.remote_ip))
+                service._log(tr("登录失败: 账号 %s（来自 %s）") % (username or tr("(空)"), self.remote_ip))
 
             def on_connect(self):
                 service.connections += 1
-                service._log("客户端已连接: %s" % self.remote_ip)
+                service._log(tr("客户端已连接: %s") % self.remote_ip)
                 if service._on_conn is not None:
                     try:
                         service._on_conn(service.connections)
@@ -387,7 +398,7 @@ class FtpService:
 
             def on_disconnect(self):
                 service.connections = max(0, service.connections - 1)
-                service._log("客户端已断开: %s" % self.remote_ip)
+                service._log(tr("客户端已断开: %s") % self.remote_ip)
                 if service._on_conn is not None:
                     try:
                         service._on_conn(service.connections)
@@ -420,24 +431,24 @@ class FtpService:
     def start(self, user, password, backup_dir, port):
         """启动服务。返回 (是否成功, 提示文本)；异常一律转成文本，不抛出。"""
         if self.is_running:
-            return False, "服务已在运行"
+            return False, tr("服务已在运行")
         if not dependency_ok():
-            return False, "缺少依赖 pyftpdlib，请先执行  pip install pyftpdlib"
+            return False, tr("缺少依赖 pyftpdlib，请先执行  pip install pyftpdlib")
         if not user:
-            return False, "用户名不能为空"
+            return False, tr("用户名不能为空")
         if not password:
-            return False, "密码不能为空（可点「随机」生成）"
+            return False, tr("密码不能为空（可点「随机」生成）")
         if not backup_dir:
-            return False, "请先选择备份保存目录"
+            return False, tr("请先选择备份保存目录")
         if not (isinstance(port, int) and 1 <= port <= 65535):
-            return False, "端口需为 1 ~ 65535"
+            return False, tr("端口需为 1 ~ 65535")
         if not os.path.isdir(backup_dir):
             try:
                 os.makedirs(backup_dir, exist_ok=True)
             except Exception as e:
-                return False, "目录不存在且无法创建: %s (%s)" % (backup_dir, e)
+                return False, tr("目录不存在且无法创建: %s (%s)") % (backup_dir, e)
         if port_in_use(port):
-            return False, "端口 %d 已被占用（可能已有 FTP 服务在运行）" % port
+            return False, tr("端口 %d 已被占用（可能已有 FTP 服务在运行）") % port
 
         self.user = user
         self.password = password
@@ -451,7 +462,7 @@ class FtpService:
             server = FTPServer(("0.0.0.0", port), handler)
         except Exception as e:
             self._server = None
-            return False, "启动失败: %s" % e
+            return False, tr("启动失败: %s") % e
 
         if self._on_log is not None:
             self._silence_library_logger()  # 兜底再压一次（构造过程可能重配过 logger）
@@ -459,8 +470,8 @@ class FtpService:
         self._server = server
         self._thread = threading.Thread(target=server.serve_forever, daemon=True)
         self._thread.start()
-        self._log("服务已启动，监听 0.0.0.0:%d，根目录 %s" % (port, backup_dir))
-        return True, "服务已启动"
+        self._log(tr("服务已启动，监听 0.0.0.0:%d，根目录 %s") % (port, backup_dir))
+        return True, tr("服务已启动")
 
     def stop(self, wait=True):
         """停止服务。返回是否确实执行了停止。"""
@@ -469,7 +480,7 @@ class FtpService:
         try:
             self._server.close_all()
         except Exception as e:
-            self._log("停止服务时出现异常: %s" % e)
+            self._log(tr("停止服务时出现异常: %s") % e)
         if wait and self._thread is not None:
             try:
                 self._thread.join(timeout=5)
@@ -478,7 +489,7 @@ class FtpService:
         self._server = None
         self._thread = None
         self.connections = 0
-        self._log("服务已停止")
+        self._log(tr("服务已停止"))
         return True
 
     def connection_card(self):
@@ -486,17 +497,17 @@ class FtpService:
         ips = self.lan_ips or list_lan_ips()
         primary = ips[0]
         others = ips[1:]
-        rows = [("地址", "%s（推荐）" % primary)]
+        rows = [(tr("地址"), tr("%s（推荐）") % primary)]
         if others:
             rows.append(
-                ("备用地址", " 或 ".join(others) + "（多半是虚拟网卡，手机连不上）")
+                (tr("备用地址"), i18n.or_sep().join(others) + tr("（多半是虚拟网卡，手机连不上）"))
             )
         rows += [
-            ("端口", str(self.port)),
-            ("用户名", self.user),
-            ("密码", self.password),
-            ("远程目录", "/"),
-            ("传输模式", "被动(PASV)"),
+            (tr("端口"), str(self.port)),
+            (tr("用户名"), self.user),
+            (tr("密码"), self.password),
+            (tr("远程目录"), "/"),
+            (tr("传输模式"), tr("被动(PASV)")),
         ]
         return rows
 
@@ -626,9 +637,10 @@ def recent_log_text(max_lines=LOG_TAIL_LINES):
             lines = f.read().splitlines()
         tail = lines[-max_lines:]
         header = [
-            "# 日志目录: %s" % d,
-            "# 文件: %s" % names[-1],
-            "# 共 %d 行，以下为后 %d 行%s" % (len(lines), len(tail), "（已截断）" if len(lines) > max_lines else ""),
+            tr("# 日志目录: %s") % d,
+            tr("# 文件: %s") % names[-1],
+            tr("# 共 %d 行，以下为后 %d 行%s")
+            % (len(lines), len(tail), tr("（已截断）") if len(lines) > max_lines else ""),
             "",
         ]
         return "\n".join(header + tail)
@@ -650,7 +662,7 @@ def is_admin():
 
 def running_mode():
     """运行方式：打包 exe / 源码，供诊断判断"""
-    return "exe（PyInstaller 打包）" if getattr(sys, "frozen", False) else "源码/脚本"
+    return tr("exe（PyInstaller 打包）") if getattr(sys, "frozen", False) else tr("源码/脚本")
 
 
 def probe_port_banner(port, host="127.0.0.1", timeout=2.0):
@@ -761,7 +773,7 @@ def blocked_programs(keywords=("python",)):
         if not program or not any(k.lower() in program.lower() for k in keywords):
             return
         hits.append(
-            "%s | 程序 %s | 配置文件 %s"
+            tr("%s | 程序 %s | 配置文件 %s")
             % (
                 _netsh_field(body, "name") or "?",
                 program,
@@ -826,7 +838,7 @@ def dir_writable(path):
         with open(probe, "w", encoding="utf-8") as f:
             f.write("x")
         os.remove(probe)
-        return (True, "可写")
+        return (True, tr("可写"))
     except Exception as e:
         return (False, str(e))
 
@@ -850,65 +862,69 @@ def passive_ports_occupied(sample=5):
 def collect_environment(backup_dir, port, service_running=False, password="", extra=None):
     """环境信息文本"""
     lines = []
-    lines.append("DataBackup Companion 诊断报告")
-    lines.append("生成时间: %s" % datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    lines.append(tr("DataBackup Companion 诊断报告"))
+    lines.append(tr("生成时间: %s") % datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
     lines.append("=" * 56)
-    lines.append("[环境]")
-    lines.append("系统: %s" % platform.platform())
+    lines.append(tr("[环境]"))
+    lines.append(tr("系统: %s") % platform.platform())
     lines.append("Python: %s" % sys.version.replace("\n", " "))
-    lines.append("主机名: %s" % socket.gethostname())
-    lines.append("局域网 IP: %s" % (" 或 ".join(list_lan_ips())))
+    lines.append(tr("主机名: %s") % socket.gethostname())
+    lines.append(tr("局域网 IP: %s") % i18n.or_sep().join(list_lan_ips()))
     # 网卡明细：掩码/网关/是否虚拟网卡 —— 用户常常不知道该填哪个地址
     for nic in network_details():
         lines.append(
-            "  网卡: %s/%s 网关 %s [%s]  %s"
+            tr("  网卡: %s/%s 网关 %s [%s]  %s")
             % (
-                nic["ip"], nic["mask"] or "?", nic["gateway"] or "无",
-                "虚拟网卡·不要填" if nic["virtual"] else "真实网卡·手机填这个",
+                nic["ip"], nic["mask"] or "?", nic["gateway"] or tr("无"),
+                tr("虚拟网卡·不要填") if nic["virtual"] else tr("真实网卡·手机填这个"),
                 nic["desc"],
             )
         )
-    lines.append("备份目录: %s" % backup_dir)
+    lines.append(tr("备份目录: %s") % backup_dir)
     writable, why = dir_writable(backup_dir)
-    lines.append("备份目录可写: %s" % ("是" if writable else "否（%s）" % why))
+    lines.append(tr("备份目录可写: %s") % (tr("是") if writable else tr("否（%s）") % why))
     try:
         usage = shutil.disk_usage(os.path.abspath(backup_dir) if os.path.exists(backup_dir) else ".")
-        lines.append("磁盘空间: 总 %s / 剩余 %s" % (human_size(usage.total), human_size(usage.free)))
+        lines.append(tr("磁盘空间: 总 %s / 剩余 %s") % (human_size(usage.total), human_size(usage.free)))
     except Exception as e:
-        lines.append("磁盘空间: 读取失败 (%s)" % e)
-    lines.append("端口 %d: %s" % (port, describe_port(port, service_running)))
+        lines.append(tr("磁盘空间: 读取失败 (%s)") % e)
+    lines.append(tr("端口 %d: %s") % (port, describe_port(port, service_running)))
     banner = probe_port_banner(port)
     if banner:
-        lines.append("端口 %d 的 FTP 问候语: %s" % (port, banner))
+        lines.append(tr("端口 %d 的 FTP 问候语: %s") % (port, banner))
         lines.append(
-            "是否本工具的服务: %s"
-            % ("是" if "DataBackup Companion" in banner else "否（问候语不匹配，占端口的是其它 FTP 软件）")
+            tr("是否本工具的服务: %s")
+            % (tr("是") if "DataBackup Companion" in banner else tr("否（问候语不匹配，占端口的是其它 FTP 软件）"))
         )
     elif port_in_use(port):
-        lines.append("端口 %d 的 FTP 问候语: 连上了但没吐数据 —— 多半不是 FTP 服务（或不是本工具）" % port)
-    lines.append("被动端口段: %d ~ %d" % (PASSIVE_MIN, PASSIVE_MIN + PASSIVE_COUNT - 1))
+        lines.append(tr("端口 %d 的 FTP 问候语: 连上了但没吐数据 —— 多半不是 FTP 服务（或不是本工具）") % port)
+    lines.append(tr("被动端口段: %d ~ %d") % (PASSIVE_MIN, PASSIVE_MIN + PASSIVE_COUNT - 1))
     busy = passive_ports_occupied()
-    lines.append("被动端口抽查: %s" % ("被占用 %s" % busy if busy else "抽查端口均空闲"))
+    lines.append(
+        tr("被动端口抽查: %s")
+        % (tr("被占用 %s") % busy if busy else tr("抽查端口均空闲"))
+    )
     # 本工具自身信息
-    lines.append("工具版本: %s（构建 tag %s）" % (COMPANION_VERSION, app_build_tag()))
-    lines.append("运行方式: %s" % running_mode())
+    lines.append(tr("工具版本: %s（构建 tag %s）") % (COMPANION_VERSION, app_build_tag()))
+    lines.append(tr("运行方式: %s") % running_mode())
     admin = is_admin()
-    lines.append("管理员权限: %s" % ("是" if admin else ("否" if admin is False else "未知")))
+    lines.append(tr("管理员权限: %s") % (tr("是") if admin else (tr("否") if admin is False else tr("未知"))))
     # 防火墙当前配置文件状态（可能需管理员，失败则记录）
     profile_text = _run_console(["netsh", "advfirewall", "show", "currentprofile"], timeout=15)
     lines.append(
-        "防火墙(当前配置): %s" % (" ".join(profile_text.split()) if profile_text.strip() else "无输出")
+        tr("防火墙(当前配置): %s") % (" ".join(profile_text.split()) if profile_text.strip() else tr("无输出"))
     )
     # 我们自己的两条规则是否真的生效
     for name in ("DataBackup FTP %d" % port, "DataBackup FTP Passive %d-%d" % (PASSIVE_MIN, PASSIVE_MIN + PASSIVE_COUNT - 1)):
         exists, enabled = firewall_rule_state(name)
         lines.append(
-            "防火墙规则[%s]: %s" % (name, "缺失" if not exists else ("已启用" if enabled else "存在但未启用"))
+            tr("防火墙规则[%s]: %s")
+            % (name, tr("缺失") if not exists else (tr("已启用") if enabled else tr("存在但未启用")))
         )
     # 程序级 Block 规则（用 python.exe 起服务会被它拦，且表现是「毫无反应」）
     blocked = blocked_programs()
     if blocked:
-        lines.append("!! 检测到程序级阻止规则（用它起服务会收不到任何连接，建议用 bat/exe 的 pythonw 启动）：")
+        lines.append(tr("!! 检测到程序级阻止规则（用它起服务会收不到任何连接，建议用 bat/exe 的 pythonw 启动）："))
         for b in blocked:
             lines.append("   %s" % b)
     return "\n".join(lines) + "\n"
@@ -917,16 +933,16 @@ def collect_environment(backup_dir, port, service_running=False, password="", ex
 def collect_ftp_status(user, port, password="", service_running=False, backup_dir="", theme=""):
     """FTP 服务状态文本（密码永不输出，只记是否为空与长度）"""
     lines = []
-    lines.append("[FTP 服务]")
-    lines.append("用户名: %s" % (user or DEFAULT_USER))
-    lines.append("密码: %s" % ("未设置（空）" if not password else "已设置，长度 %d（不输出内容）" % len(password)))
-    lines.append("监听端口: %d" % port)
-    lines.append("端口状态: %s" % ("已被占用" if port_in_use(port) else "空闲"))
-    lines.append("服务状态: %s" % ("运行中" if service_running else "未运行（诊断模式不会启动服务）"))
-    lines.append("备份目录: %s" % (backup_dir or ""))
+    lines.append(tr("[FTP 服务]"))
+    lines.append(tr("用户名: %s") % (user or DEFAULT_USER))
+    lines.append(tr("密码: %s") % (tr("未设置（空）") if not password else tr("已设置，长度 %d（不输出内容）") % len(password)))
+    lines.append(tr("监听端口: %d") % port)
+    lines.append(tr("端口状态: %s") % (tr("已被占用") if port_in_use(port) else tr("空闲")))
+    lines.append(tr("服务状态: %s") % (tr("运行中") if service_running else tr("未运行（诊断模式不会启动服务）")))
+    lines.append(tr("备份目录: %s") % (backup_dir or ""))
     if theme:
-        lines.append("界面主题: %s" % theme)
-    lines.append("自检: 诊断模式未启动服务，跳过（正常启动时会自动自检）")
+        lines.append(tr("界面主题: %s") % theme)
+    lines.append(tr("自检: 诊断模式未启动服务，跳过（正常启动时会自动自检）"))
     return "\n".join(lines) + "\n"
 
 
@@ -959,7 +975,7 @@ def group_stats(entries):
     for rel, is_dir, size in entries:
         if is_dir:
             continue
-        group = rel.split(os.sep)[0] if os.sep in rel else "(根目录)"
+        group = rel.split(os.sep)[0] if os.sep in rel else tr("(根目录)")
         cnt, total = stats.get(group, (0, 0))
         stats[group] = (cnt + 1, total + max(size, 0))
     return stats
@@ -969,26 +985,26 @@ def collect_file_inventory(backup_dir):
     """文件清单 + 分组统计 + 0 字节文件"""
     entries = walk_entries(backup_dir)
     lines = []
-    lines.append("[备份文件清单]")
+    lines.append(tr("[备份文件清单]"))
     stats = group_stats(entries)
     for group in sorted(stats):
         cnt, total = stats[group]
-        lines.append("%s/: %d 个文件, 共 %s" % (group, cnt, human_size(total)))
+        lines.append(tr("%s/: %d 个文件, 共 %s") % (group, cnt, human_size(total)))
     lines.append("")
-    lines.append("[目录树]")
+    lines.append(tr("[目录树]"))
     for rel, is_dir, size in entries:
         if is_dir:
-            lines.append("  [目录] %s" % rel)
+            lines.append(tr("  [目录] %s") % rel)
         else:
             lines.append("  %s  (%s)" % (rel, human_size(size)))
     zero_files = [rel for rel, is_dir, size in entries if not is_dir and size == 0]
     lines.append("")
-    lines.append("[0 字节文件]")
+    lines.append(tr("[0 字节文件]"))
     if zero_files:
         for f in zero_files:
             lines.append("  %s" % f)
     else:
-        lines.append("  无")
+        lines.append(tr("  无"))
     return "\n".join(lines) + "\n"
 
 
@@ -1007,7 +1023,7 @@ def collect_integrity(backup_dir):
     返回 (文本, 异常列表)"""
     lines = []
     anomalies = []
-    lines.append("[完整性检查]")
+    lines.append(tr("[完整性检查]"))
 
     apps_root = os.path.join(backup_dir, "apps")
     if os.path.isdir(apps_root):
@@ -1015,7 +1031,7 @@ def collect_integrity(backup_dir):
             d for d in os.listdir(apps_root)
             if os.path.isdir(os.path.join(apps_root, d))
         )
-        lines.append("应用备份（apps/）: %d 个应用" % len(app_dirs))
+        lines.append(tr("应用备份（apps/）: %d 个应用") % len(app_dirs))
         for app in app_dirs:
             app_path = os.path.join(apps_root, app)
             version_dirs = sorted(
@@ -1034,27 +1050,27 @@ def collect_integrity(backup_dir):
                 zero = [f for f in files if os.path.getsize(os.path.join(ver_path, f)) == 0]
                 issues = []
                 if not config_ok:
-                    issues.append("config 缺失")
+                    issues.append(tr("config 缺失"))
                 if archive_no_md5:
-                    issues.append("归档缺 md5: %s" % ",".join(archive_no_md5))
+                    issues.append(tr("归档缺 md5: %s") % ",".join(archive_no_md5))
                 if md5_no_archive:
-                    issues.append("md5 无对应归档: %s" % ",".join(md5_no_archive))
+                    issues.append(tr("md5 无对应归档: %s") % ",".join(md5_no_archive))
                 if zero:
-                    issues.append("0 字节: %s" % ",".join(zero))
+                    issues.append(tr("0 字节: %s") % ",".join(zero))
                 cfg_path = os.path.join(ver_path, "package_restore_config.json")
                 if config_ok and not is_valid_json(cfg_path):
-                    issues.append("config 不是合法 JSON")
+                    issues.append(tr("config 不是合法 JSON"))
                 if issues:
                     lines.append("  x %s/%s: %s" % (app, ver, "; ".join(issues)))
                     anomalies.append("%s/%s: %s" % (app, ver, "; ".join(issues)))
                 else:
-                    lines.append("  - %s/%s: %d 归档, md5 配对 OK" % (app, ver, len(archives)))
+                    lines.append(tr("  - %s/%s: %d 归档, md5 配对 OK") % (app, ver, len(archives)))
     else:
-        lines.append("应用备份（apps/）: 目录不存在（可能从未备份应用）")
+        lines.append(tr("应用备份（apps/）: 目录不存在（可能从未备份应用）"))
 
     migration_dir = os.path.join(backup_dir, "migration")
     lines.append("")
-    lines.append("[云端迁移包（migration/）]")
+    lines.append(tr("[云端迁移包（migration/）]"))
     if os.path.isdir(migration_dir):
         pkgs = sorted(
             f for f in os.listdir(migration_dir)
@@ -1065,17 +1081,17 @@ def collect_integrity(backup_dir):
                 size = os.path.getsize(os.path.join(migration_dir, f))
                 lines.append("  %s  (%s)" % (f, human_size(size)))
         else:
-            lines.append("  目录为空")
+            lines.append(tr("  目录为空"))
     else:
-        lines.append("  目录不存在（尚未导出过云端迁移包）")
+        lines.append(tr("  目录不存在（尚未导出过云端迁移包）"))
 
     lines.append("")
-    lines.append("[异常汇总]")
+    lines.append(tr("[异常汇总]"))
     if anomalies:
         for a in anomalies:
             lines.append("  x %s" % a)
     else:
-        lines.append("  无")
+        lines.append(tr("  无"))
 
     return "\n".join(lines) + "\n", anomalies
 
@@ -1096,38 +1112,9 @@ def collect_summary_json(backup_dir, anomalies, port):
     }
 
 
-DIAGNOSE_README = """DataBackup Companion 诊断包
-================================================
-配合手机端 DataBackup 的「导出日志」一起发来，定位效率最高。
-
-文件说明
-------------------------------------------------
-  README.txt          本说明
-  environment.txt     系统/网络/端口/防火墙/版本等环境信息
-  ftp_status.txt      账号与端口状态（**密码永不写入**，只记录是否为空与长度）
-  file_inventory.txt  备份目录的文件清单
-  integrity_check.txt 归档与 .md5 / config json 的完整性检查
-  session_logs.txt    本工具的运行日志（最近若干行，含连接与登录记录）
-  diagnose.json       以上信息的结构化版本，便于脚本比对
-
-自查顺序（多数问题在前两步就能看出来）
-------------------------------------------------
-  1. environment.txt 里「端口 N」那一行
-       - 「已被占用（占用进程 xxx）—— 不是本工具」→ 换端口或关掉那个程序
-       - 「已被占用（本工具服务运行中）」→ 正常，看第 2 步
-  2. session_logs.txt
-       - 有「客户端已连接」+「通信正常: 账号 xxx」→ 手机连上了，问题在后面
-       - 有「登录失败: 账号 xxx」→ 手机端填的用户名/密码与电脑不一致
-       - 手机点测试通信后**完全没有任何新行** → 手机连的不是本工具，多半是端口被别的软件占了
-  3. environment.txt 里「防火墙规则[...]」与「程序级阻止规则」
-       - 规则「缺失」或检测到 Block 规则 → 以管理员身份重新运行一次本工具（bat 会自动加规则）
-  4. environment.txt 里「网卡」各行
-       - 手机要填标着「真实网卡·手机填这个」的那个地址；虚拟网卡（VMware/Clash/VPN）不要填
-
-隐私提示
-------------------------------------------------
-  诊断包不含密码；但日志里可能包含内网 IP 与账号名，转发前请确认可接受。
-"""
+def diagnose_readme():
+    """Localized README.txt placed in diagnostic packages (English/Chinese)."""
+    return i18n.diagnose_readme()
 
 
 def create_diagnose_zip(user, backup_dir, port, service_running=False, password="", theme=""):
@@ -1156,7 +1143,7 @@ def create_diagnose_zip(user, backup_dir, port, service_running=False, password=
     zip_path = os.path.join(backup_dir, "DataBackup_diagnose_%s.zip" % ts)
 
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
-        zf.writestr("README.txt", DIAGNOSE_README, compress_type=zipfile.ZIP_DEFLATED)
+        zf.writestr("README.txt", diagnose_readme(), compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("environment.txt", env_text, compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("ftp_status.txt", ftp_text, compress_type=zipfile.ZIP_DEFLATED)
         zf.writestr("file_inventory.txt", inv_text, compress_type=zipfile.ZIP_DEFLATED)
@@ -1165,7 +1152,7 @@ def create_diagnose_zip(user, backup_dir, port, service_running=False, password=
         log_text = recent_log_text()
         zf.writestr(
             "session_logs.txt",
-            log_text or "（未采集到日志：本机尚未运行过服务，或日志目录不可写）",
+            log_text or tr("（未采集到日志：本机尚未运行过服务，或日志目录不可写）"),
             compress_type=zipfile.ZIP_DEFLATED,
         )
         zf.writestr(

@@ -1,5 +1,7 @@
 # DataBackup Companion — FTP 数据服务器
 
+[English](README.en.md) | 简体中文
+
 Windows 上一键部署 FTP 备份服务器,配合 [DataBackup 定制版](https://github.com/boluo4169-commits/Android-DataBackup-custom) 的云备份(FTP)功能,实现「手机 → 电脑」无线中转备份:
 
 - 不占手机存储空间,备份直接落在电脑硬盘
@@ -24,18 +26,29 @@ Windows 上一键部署 FTP 备份服务器,配合 [DataBackup 定制版](https:
 
 两者都是**图形界面**，操作一样：
 
-1. 首次运行会请求管理员权限（配置防火墙需要），随后打开主窗口
+1. bat 版首次运行会自动请求管理员权限（配置防火墙需要）；exe 版请右键「以管理员身份运行」，随后打开主窗口
 2. 在窗口里填**用户名 / 密码 / 备份目录 / 端口**——密码可点「随机」自动生成，目录可点「浏览」选择，之后会被记住，下次打开自动带出
 3. 点 **「开启」**：服务启动并自动做一次本地回环自检，通过后上方显示「● 服务运行中」
 4. 上方**连接信息卡片**列出了手机端要填的全部内容，点「复制全部」可直接粘贴
 5. 手机 DataBackup → 云备份 → FTP，照卡片填写
 6. 用完点 **「停止」** 或直接关窗口（关窗口会先停止服务）
 
-界面左下角有 **「深色模式」** 勾选框，可随时在浅色/深色之间切换（零依赖实现，选择会记住）。
+界面左下角有 **「切换到深色 / 切换到浅色」** 按钮，可随时在浅色/深色之间切换（零依赖实现，选择会记住）。
 
 配置文件在 `%USERPROFILE%\.databackup_ftp_config.json`（明文，仅限可信局域网场景）。
 
 命令行参数会**预填**到界面（不做无界面安装）：`DataBackupFTPServer.exe <用户名> <密码> <备份目录>`。
+
+### 界面语言
+
+界面会跟随 Windows 显示语言：中文系统显示中文，其它系统显示英文。也可以手动指定：
+
+```bat
+DataBackupFTPServer.exe --lang=zh
+DataBackupFTPServer.exe --lang=en
+```
+
+或设置环境变量 `DATABACKUP_LANG=zh|en`；显式指定后会写入配置文件，否则始终跟随系统语言。
 
 ## 手机端配置对照
 
@@ -76,6 +89,7 @@ Windows 上一键部署 FTP 备份服务器,配合 [DataBackup 定制版](https:
 ## 维护者说明
 
 - 服务核心在 `src/ftp_core.py`（无 UI 依赖：凭证、启停、自检、诊断、更新检查），界面入口为 `src/DataBackupFTPServer.py`。**改逻辑改 `ftp_core.py`，两边入口同时生效。**
+- 翻译在 `src/i18n.py`（零依赖；中文原文作 key，另附英文词表）。新增界面文字请用 `tr("…")` 包起来，并运行 `python tools/check_i18n.py` 检查英文词表是否缺项。
 - `DataBackupFTPServer.bat` 是**自包含脚本版**，尾部内嵌了上面两个文件的副本（运行时提取到 `%TEMP%\DataBackupFTP_server` 执行）。**不要手改内嵌块**，改完 `src/` 后执行一次：
 
   ```
@@ -83,7 +97,7 @@ Windows 上一键部署 FTP 备份服务器,配合 [DataBackup 定制版](https:
   python tools/sync_bat.py --check   # 只检查是否已同步
   ```
 
-- 无界面参数（供 CI / 自动化）：`--exit-after-selftest <用户名> <密码> <目录>` 起服务→回环自检→退出（0 通过 / 2 失败）；`--diagnose` 生成诊断包后退出。
+- 无界面参数（供 CI / 自动化）：`--exit-after-selftest <用户名> <密码> <目录>` 起服务→回环自检→退出（0 通过 / 2 失败）；`--diagnose` 生成诊断包后退出。`--lang=zh|en` 指定输出语言。
 
 ## 安全提示
 

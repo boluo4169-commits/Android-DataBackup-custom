@@ -39,6 +39,20 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
     private var client: OkHttpSardine? = null
     private var okHttpClient: OkHttpClient? = null
 
+    /** 上传专用客户端：读超时单独放宽，见 [UPLOAD_TIMEOUT_SECONDS]。 */
+    private var uploadClient: OkHttpClient? = null
+
+    companion object {
+        /**
+         * 上传读超时。60 秒对「服务端收完再转存」的后端必然不够：
+         * 实测 OpenList（手机模块）+ 移动云盘，2 GiB 分卷局域网几秒就传完，
+         * 之后 OpenList 还要把这一片推给云盘，60 秒内回不了响应，
+         * 客户端判读超时 → 整个备份失败，且一片都没传上去（2026-12-11）。
+         * FTP 侧一直是 300 秒，这里取更宽松的 600 秒，仍保留连接与常规请求的短超时。
+         */
+        private const val UPLOAD_TIMEOUT_SECONDS = 600L
+    }
+
     private fun log(msg: () -> String): String = run {
         LogUtil.log { "WebDAVClientImpl" to msg() }
         msg()
@@ -59,8 +73,6 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         // insecure 开关仅用于信任自签名 HTTPS 证书；明文 http 与原版行为一致，直接放行。
         val builder = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(60, TimeUnit.SECONDS)
-            .writeTimeout(60, TimeUnit.SECONDS)
         if (extra.insecure) {
             try {
                 val trustAllCerts = arrayOf<TrustManager>(
@@ -81,7 +93,15 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
             }
         }
 
-        okHttpClient = builder.build()
+        okHttpClient = builder
+            .readTimeout(60, TimeUnit.SECONDS)
+            .writeTimeout(60, TimeUnit.SECONDS)
+            .build()
+        // 上传单独放宽：同一份 TLS 配置再 build 一个，两处互不影响
+        uploadClient = builder
+            .readTimeout(UPLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .writeTimeout(UPLOAD_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            .build()
         client = OkHttpSardine(okHttpClient!!).apply {
             setCredentials(entity.user, entity.pass)
             list(entity.host)
@@ -91,6 +111,7 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
     override fun disconnect() {
         client = null
         okHttpClient = null
+        uploadClient = null
     }
 
     override fun mkdir(dst: String) = withClient { client ->
@@ -118,7 +139,8 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         val dstPath = "${getPath(dst)}/$name"
         log { "upload: $src to $dstPath" }
         val srcFile = File(src)
-        val http = okHttpClient ?: throw NullPointerException("HttpClient is null.")
+        // 上传走独立客户端：读/写超时放宽到 10 分钟，避免「服务端收完再转存」时被判读超时
+        val http = uploadClient ?: throw NullPointerException("UploadClient is null.")
         val request = Request.Builder()
             .url(dstPath)
             .put(CountingFileRequestBody(srcFile, null) { written, total -> onUploading(written, total) })

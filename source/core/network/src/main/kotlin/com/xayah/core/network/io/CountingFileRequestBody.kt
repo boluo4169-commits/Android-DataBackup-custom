@@ -18,6 +18,9 @@ class CountingFileRequestBody(
 
     override fun contentLength(): Long = file.length()
 
+    // Only WebDAVUploader may replay a PUT, including a 503 with Retry-After: 0.
+    override fun isOneShot(): Boolean = true
+
     override fun writeTo(sink: BufferedSink) {
         val total = file.length()
         var written = 0L

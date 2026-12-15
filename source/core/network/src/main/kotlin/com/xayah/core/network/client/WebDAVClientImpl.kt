@@ -7,7 +7,6 @@ import com.xayah.core.common.util.toPathString
 import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.model.database.WebDAVExtra
 import com.xayah.core.network.R
-import com.xayah.core.network.io.CountingFileRequestBody
 import com.xayah.core.network.io.CountingOutputStreamImpl
 import com.xayah.core.network.util.getExtraEntity
 import com.xayah.core.rootservice.parcelables.PathParcelable
@@ -25,9 +24,7 @@ import com.xayah.libsardine.impl.OkHttpSardine
 import com.xayah.libsardine.impl.SardineException
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
-import okhttp3.Request
 import java.io.File
-import java.io.IOException
 import java.util.concurrent.TimeUnit
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
@@ -37,7 +34,7 @@ import javax.net.ssl.X509TrustManager
 
 class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDAVExtra) : CloudClient {
     private var client: OkHttpSardine? = null
-    private var okHttpClient: OkHttpClient? = null
+    private var uploader: WebDAVUploader? = null
 
     private fun log(msg: () -> String): String = run {
         LogUtil.log { "WebDAVClientImpl" to msg() }
@@ -81,16 +78,17 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
             }
         }
 
-        okHttpClient = builder.build()
-        client = OkHttpSardine(okHttpClient!!).apply {
+        val http = builder.build()
+        client = OkHttpSardine(http).apply {
             setCredentials(entity.user, entity.pass)
             list(entity.host)
         }
+        uploader = WebDAVUploader(http, log = { message -> log { message } })
     }
 
     override fun disconnect() {
         client = null
-        okHttpClient = null
+        uploader = null
     }
 
     override fun mkdir(dst: String) = withClient { client ->
@@ -113,36 +111,22 @@ class WebDAVClientImpl(private val entity: CloudEntity, private val extra: WebDA
         client.move(getPath(src), getPath(dst), false)
     }
 
-    override fun upload(src: String, dst: String, onUploading: (read: Long, total: Long) -> Unit) {
+    override suspend fun upload(src: String, dst: String, onUploading: (read: Long, total: Long) -> Unit) {
         val name = PathUtil.getFileName(src)
         val dstPath = "${getPath(dst)}/$name"
-        log { "upload: $src to $dstPath" }
-        val srcFile = File(src)
-        val http = okHttpClient ?: throw NullPointerException("HttpClient is null.")
-        val request = Request.Builder()
-            .url(dstPath)
-            .put(CountingFileRequestBody(srcFile, null) { written, total -> onUploading(written, total) })
-            .header("Authorization", Credentials.basic(entity.user, entity.pass))
-            .build()
-        http.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("Upload failed: ${response.code}")
-            }
-        }
-        // 上传后校验远端大小：跨网段/NAT 下数据连接可能在传输中途失效而服务端仍回 2xx，
-        // 只判状态码会把残缺包当成功 —— 随后本地临时包被删，源数据只剩云端残包（2026-09-01
-        // FTP 侧实测过同类「假成功」，5.8GiB 只到 4.4GiB）。与 FTP 实现保持一致。
-        // 只在远端能报出有效大小（>0）时比对：部分 WebDAV 服务端不返回 getcontentlength，
-        // 此时 size() 为 0/-1，不能据此误报。
-        val srcFileSize = srcFile.length()
-        // 必须传「相对路径」：size() 内部还会再走一次 getPath()，而 dstPath 已经是完整 URL，
-        // 直接传会被拼成 "http://host/http://host/..." → 404（2026-09-13 实测，dufs 日志里
-        // 可见 `PROPFIND /http://192.168.1.3:5000/...` 404），校验会静默失效。
-        val remoteSize = runCatching { size("$dst/$name") }.getOrDefault(-1L)
-        if (remoteSize > 0 && remoteSize != srcFileSize) {
-            runCatching { deleteFile(dstPath) }
-            throw IOException("Remote file size mismatch after upload: $remoteSize/$srcFileSize bytes. Transfer may have been truncated by the network, please check connectivity and retry.")
-        }
+        checkNotNull(uploader) { "WebDAV client is not connected." }.upload(
+            file = File(src),
+            url = dstPath,
+            authorization = Credentials.basic(entity.user, entity.pass),
+            remoteSize = {
+                try {
+                    size("$dst/$name")
+                } catch (e: SardineException) {
+                    throw WebDAVUploader.HttpError(e.statusCode).apply { initCause(e) }
+                }
+            },
+            onUploading = onUploading,
+        )
     }
 
     override fun download(src: String, dst: String, onDownloading: (written: Long, total: Long) -> Unit) = withClient { client ->

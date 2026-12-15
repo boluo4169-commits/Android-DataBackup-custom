@@ -16,6 +16,9 @@ import com.xayah.core.util.filesDir
 import com.xayah.core.util.model.ShellResult
 import com.xayah.core.util.withLog
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import java.io.File
@@ -96,11 +99,14 @@ class CloudRepository @Inject constructor(
                 log { "Split $srcBytes bytes into ${parts.size} volumes ($splitBytes bytes each)." }
 
                 var uploaded = 0L
-                parts.forEach { part ->
+                parts.forEachIndexed { index, part ->
+                    currentCoroutineContext().ensureActive()
+                    val offset = uploaded
+                    log { "Uploading volume ${index + 1}/${parts.size}: ${File(part).name}" }
                     client.upload(
                         src = part,
                         dst = dstDir,
-                        onUploading = { read, _ -> onUploading(uploaded + read, srcBytes) }
+                        onUploading = { read, _ -> onUploading(offset + read, srcBytes) }
                     )
                     uploaded += File(part).length()
                 }
@@ -110,6 +116,7 @@ class CloudRepository @Inject constructor(
                 out.add("Upload succeed.")
             }
         }.onFailure {
+            if (it is CancellationException) throw it
             isSuccess = false
             val stringWriter = StringWriter()
             val printWriter = PrintWriter(stringWriter)

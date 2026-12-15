@@ -17,7 +17,7 @@ interface CloudClient {
     fun mkdir(dst: String)
     fun mkdirRecursively(dst: String)
     fun renameTo(src: String, dst: String)
-    fun upload(src: String, dst: String, onUploading: (read: Long, total: Long) -> Unit)
+    suspend fun upload(src: String, dst: String, onUploading: (read: Long, total: Long) -> Unit)
     fun download(src: String, dst: String, onDownloading: (written: Long, total: Long) -> Unit)
     fun deleteFile(src: String)
     fun removeDirectory(src: String)

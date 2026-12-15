@@ -1,6 +1,7 @@
 plugins {
     alias(libs.plugins.library.common)
     alias(libs.plugins.library.hilt)
+    alias(libs.plugins.library.test)
 }
 
 android {
@@ -17,6 +18,8 @@ dependencies {
 
     // OkHttp
     implementation(libs.okhttp)
+    implementation(libs.kotlinx.coroutines.core.jvm)
+    testImplementation(libs.okhttp.mockwebserver)
 
     // Retrofit
     implementation(libs.retrofit)

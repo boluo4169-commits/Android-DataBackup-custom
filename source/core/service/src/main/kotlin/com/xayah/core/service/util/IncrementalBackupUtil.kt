@@ -146,6 +146,16 @@ object IncrementalBackupUtil {
         out.firstOrNull { it.contains(Regex("^[0-9a-f]{64} ")) }?.take(64)
 
     /**
+     * 纯文本比对：manifest 内容与当前源清单哈希、打包参数是否一致。
+     * 解析失败或任一字段不同一律 false（调用方按「已变化」走全量）。
+     * 云端备份/恢复复用同一判定逻辑，避免本地与云端两套规则漂移。
+     */
+    internal fun matches(manifestText: String, hash: String, params: ArchiveParams): Boolean {
+        val (oldHash, oldParams) = parse(manifestText) ?: return false
+        return oldHash == hash && oldParams == params
+    }
+
+    /**
      * 比对 [dst] 旁的上一份 manifest 与当前清单。
      * @return true = 源未变化且打包参数未变化，可跳过 tar；false = 已变化或无法判定（保守）
      */
@@ -160,12 +170,13 @@ object IncrementalBackupUtil {
             return false
         }
         val text = runCatching { rootService.readText(manifestPath(dst)) }.getOrNull() ?: return false
-        val (oldHash, oldParams) = parse(text) ?: run {
+        val parsed = parse(text)
+        if (parsed == null) {
             LogUtil.log { TAG to "isUnchanged: manifest parse failed for $dst, text=$text" }
             return false
         }
-        val same = oldHash == currentHash && oldParams == params
-        if (same.not()) LogUtil.log { TAG to "isUnchanged: changed dst=$dst old=${oldHash.take(8)} cur=${currentHash.take(8)}" }
+        val same = matches(text, currentHash, params)
+        if (same.not()) LogUtil.log { TAG to "isUnchanged: changed dst=$dst old=${parsed.first.take(8)} cur=${currentHash.take(8)}" }
         return same
     }
 

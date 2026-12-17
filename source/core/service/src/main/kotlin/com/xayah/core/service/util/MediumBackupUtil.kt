@@ -24,6 +24,7 @@ import com.xayah.core.util.command.Tar
 import com.xayah.core.util.command.TrashedUtil
 import com.xayah.core.util.model.ShellResult
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -77,9 +78,10 @@ class MediumBackupUtil @Inject constructor(
     }
 
     /**
-     * @param allowIncremental false = 不参与增量（云端）：既不判「未变化」也不写清单。
-     *   云端是「先写本地暂存目录 → 再上传」，暂存若因上次任务中断而残留旧归档，
-     *   跳过判定会命中并连带跳过上传 → 远端主备份缺该类型。
+     * @param allowIncremental false = 不参与增量：既不判「未变化」也不写清单。
+     * @param remoteClient / @param remoteArchive 云端增量判定：两者非空时读远端 `.manifest` 与当前源清单比对，
+     *   命中「未变化」直接 SKIP（不归档旧主版本、不执行 tar、不上传）；云端绝不用本地暂存归档判增量
+     *   （暂存目录可能残留上次中断的旧归档，拿它判会漏传 → 远端主备份缺该类型）。
      * @param beforeCompress 只在「确实要重打」时调用（「保留历史备份」在此归档旧主版本）。
      *   放在这里而不是 Service 层，是为了让归档与增量判定天然同步：内容没变走 SKIP 时
      *   绝不归档，否则 `.manifest` 被搬走，下次必然全量重打。
@@ -90,6 +92,8 @@ class MediumBackupUtil @Inject constructor(
         r: MediaEntity?,
         dstDir: String,
         allowIncremental: Boolean = true,
+        remoteClient: CloudClient? = null,
+        remoteArchive: String? = null,
         beforeCompress: suspend () -> Unit = {},
     ): ShellResult = run {
         log { "Backing up ${DataType.MEDIA_MEDIA.type}..." }
@@ -124,8 +128,28 @@ class MediumBackupUtil @Inject constructor(
             // 回收站文件被系统真删之类只会让本次跳过失效，绝不会漏掉真实变化。
             exclusionList = TrashedFilePatterns,
         )
-        // 云端（allowIncremental=false）不求哈希：省掉整个目录的 walk
+        // 云端增量同样需要源清单哈希：用于和远端 `.manifest` 比对，命中即可跳过 tar 与上传。
         val srcHash = if (allowIncremental) IncrementalBackupUtil.computeSourceHash(srcAbs = src, pruneDirs = listOf(), followSymlinks = followSymlinks) else null
+
+        // 云端增量：远端归档确实存在且其 `.manifest` 与当前源清单一致 → 直接 SKIP。
+        // 必须先于 beforeCompress() 判定：命中时绝不归档旧主版本、也不执行 tar。
+        // 网络/解析异常一律按「已变化」处理（保守），取消异常必须透传。
+        val remoteUnchanged = remoteClient != null &&
+            remoteArchive != null &&
+            srcHash != null &&
+            try {
+                cloudRepository.existsStrict(client = remoteClient, src = remoteArchive) &&
+                    cloudRepository.readRemoteText(
+                        client = remoteClient,
+                        src = IncrementalBackupUtil.manifestPath(remoteArchive)
+                    )?.let {
+                        IncrementalBackupUtil.matches(it, srcHash, params)
+                    } == true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
 
         val sizeBytes = rootService.calculateSize(src)
         // 同 packages 侧：FAT32 目标分区装不下 4 GiB 以上的单文件，提前拦下并说明原因
@@ -135,13 +159,27 @@ class MediumBackupUtil @Inject constructor(
             return@run ShellResult(code = -1, input = listOf(), out = out)
         }
         t.updateInfo(state = OperationState.PROCESSING, bytes = sizeBytes)
-        if (allowIncremental && srcHash != null && rootService.exists(dst) && IncrementalBackupUtil.isUnchanged(rootService, dst, params, srcHash)) {
+        // 云端只用远端 `.manifest` 判定；本地备份才用本地暂存归档旁的 `.manifest`
+        // （云端暂存目录可能残留上次中断的旧归档，拿它判会跳过打包+上传 → 远端缺件）。
+        val localUnchanged = remoteClient == null &&
+            allowIncremental &&
+            srcHash != null &&
+            rootService.exists(dst) &&
+            IncrementalBackupUtil.isUnchanged(rootService, dst, params, srcHash)
+        var skipped = false
+        if (remoteUnchanged || localUnchanged) {
+            skipped = true
             t.updateInfo(state = OperationState.SKIP)
             out.add(log { "Data has not changed." })
         } else {
             // 归档失败不能阻断备份：旧主备份仍在原位，新包照常覆盖它即可（安全降级）。
-            runCatching { beforeCompress() }.onFailure {
-                out.add(log { "Failed to archive previous media backup: ${it.message}" })
+            // CancellationException 必须透传，不能被 runCatching 吞掉。
+            try {
+                beforeCompress()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                out.add(log { "Failed to archive previous media backup: ${e.message}" })
             }
             // 「保留历史备份」会把主目录 rename 成 name@ts，而 Service 层的 mkdirs(dstDir)
             // 发生在归档之前。这里必须重建主目录，否则 Tar.compress 无目录可写、整项备份失败。
@@ -202,7 +240,10 @@ class MediumBackupUtil @Inject constructor(
             }
         }
 
-        t.updateInfo(state = if (isSuccess) OperationState.DONE else OperationState.ERROR, log = out.toLineString())
+        t.updateInfo(
+            state = if (skipped) null else if (isSuccess) OperationState.DONE else OperationState.ERROR,
+            log = out.toLineString()
+        )
 
         ShellResult(code = if (isSuccess) 0 else -1, input = listOf(), out = out)
     }
@@ -235,16 +276,33 @@ class MediumBackupUtil @Inject constructor(
             }
         }
 
+        var uploadSuccess = false
         val uploadResult = cloudRepository.upload(client = client, src = src, dstDir = dstDir, onUploading = { read, total -> progress = read.toFloat() / total }).apply {
+            uploadSuccess = isSuccess
             flag = false
             t.updateInfo(state = if (isSuccess) OperationState.DONE else OperationState.ERROR, log = t.getLog() + "\n${outString}", content = "100%")
         }
+        if (uploadResult.isSuccess.not()) {
+            log { "Cloud upload failed: ${uploadResult.outString.take(500)}" }
+        }
 
-        // md5 sidecar 跟随归档上传：云端恢复的完整性校验依赖它。仅在归档上传成功后补传，失败只记日志
-        if (uploadResult.isSuccess) runCatching {
-            if (java.io.File("$src.md5").exists()) cloudRepository.upload(client = client, src = "$src.md5", dstDir = dstDir)
-        }.onFailure {
-            log { "Failed to upload md5 sidecar for $src: ${it.message}." }
+        // sidecar 跟随归档上传：md5 供云端恢复完整性校验，manifest 供下次云端增量判定「未变化」。
+        // 主归档上传成功后 CloudRepository.upload 会删掉本地归档本体，但两个 sidecar 仍在本地，可独立补传；
+        // sidecar 自身失败只记日志不阻断（恢复校验退化为跳过 / 下次增量退化为全量重传，无正确性影响）。
+        if (uploadSuccess) {
+            listOf("$src.md5", IncrementalBackupUtil.manifestPath(src)).forEach { sidecar ->
+                try {
+                    if (java.io.File(sidecar).exists()) {
+                        cloudRepository.upload(client = client, src = sidecar, dstDir = dstDir).also { result ->
+                            if (result.isSuccess.not()) log { "Failed to upload sidecar $sidecar: ${result.outString.take(200)}" }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    log { "Failed to upload sidecar $sidecar: ${e.message}." }
+                }
+            }
         }
     }
 }

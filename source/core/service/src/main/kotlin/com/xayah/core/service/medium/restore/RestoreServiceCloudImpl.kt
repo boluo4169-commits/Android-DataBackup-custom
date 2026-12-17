@@ -73,7 +73,7 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
         if (m.path.isEmpty()) {
             t.update(state = OperationState.ERROR, log = "Path is empty.")
         } else {
-            mMediumRestoreUtil.download(client = mClient, m = m, t = t, dataType = DataType.PACKAGE_MEDIA, srcDir = remoteFileDir, dstDir = srcDir) { mM, mT, mPath ->
+            mMediumRestoreUtil.download(client = mClient, m = m, t = t, dataType = DataType.PACKAGE_MEDIA, srcDir = remoteFileDir, dstDir = srcDir, cacheNamespace = "${mCloudEntity.name}|$remoteFileDir") { mM, mT, mPath ->
                 mMediumRestoreUtil.restoreMedia(m = mM, t = mT, srcDir = mPath)
             }
         }

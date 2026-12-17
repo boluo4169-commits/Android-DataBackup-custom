@@ -2,6 +2,7 @@ package com.xayah.core.rootservice;
 
 import com.xayah.core.rootservice.parcelables.StatFsParcelable;
 import com.xayah.core.rootservice.parcelables.StorageStatsParcelable;
+import com.xayah.core.rootservice.parcelables.SnapshotEntryParcelable;
 import com.xayah.core.model.database.PackagePermission;
 
 interface IRemoteRootService {
@@ -34,6 +35,13 @@ interface IRemoteRootService {
     StorageStatsParcelable queryStatsForPackage(in PackageInfo packageInfo, in UserHandle user);
     List<UserInfo> getUsers();
     ParcelFileDescriptor walkFileTree(String path);
+    ParcelFileDescriptor scanFileTreeStrict(String path);
+    ParcelFileDescriptor scanFileTreeStrictWithFilters(String path, in String[] prunedRelativeDirs, in String[] excludedPatterns);
+    boolean applySnapshotMetadata(in SnapshotEntryParcelable[] entries);
+    boolean movePathStrict(String src, String dst);
+    boolean deletePathStrict(String path);
+    boolean mkdirsStrict(String path);
+    boolean extractSnapshotStream(in ParcelFileDescriptor input, String dstDir, String compressionType);
     PackageInfo getPackageArchiveInfo(String path);
     String getPackageSsaidAsUser(String packageName, int uid, int userId);
     void setPackageSsaidAsUser(String packageName, int uid, int userId, String ssaid);

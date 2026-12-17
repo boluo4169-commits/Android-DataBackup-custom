@@ -577,6 +577,7 @@ class PackagesRestoreUtil @Inject constructor(
         dataType: DataType,
         srcDir: String,
         dstDir: String,
+        cacheNamespace: String? = null,
         onDownloaded: suspend (p: PackageEntity, t: TaskDetailPackageEntity, dataType: DataType, path: String) -> Unit
     ) = run {
         // 与 restoreData 一致：按记录类型优先、其余类型兜底探测，兼容云端混合归档（user.tar / user.tar.zst）。
@@ -607,6 +608,7 @@ class PackagesRestoreUtil @Inject constructor(
                     src = src,
                     dstDir = dstDir,
                     onDownloading = { written, _ -> progress = written.toDouble() },
+                    cacheNamespace = cacheNamespace,
                     onDownloaded = {
                         onDownloaded(p, t, dataType, dstDir)
                     }

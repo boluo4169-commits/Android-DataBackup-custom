@@ -396,6 +396,7 @@ class MediumRestoreUtil @Inject constructor(
         dataType: DataType,
         srcDir: String,
         dstDir: String,
+        cacheNamespace: String? = null,
         onDownloaded: suspend (m: MediaEntity, t: TaskDetailMediaEntity, path: String) -> Unit
     ) = run {
         val ct = m.indexInfo.compressionType
@@ -418,6 +419,7 @@ class MediumRestoreUtil @Inject constructor(
                 src = src,
                 dstDir = dstDir,
                 onDownloading = { written, _ -> progress = written.toDouble() },
+                cacheNamespace = cacheNamespace,
                 onDownloaded = {
                     onDownloaded(m, t, dstDir)
                 }

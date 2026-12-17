@@ -60,6 +60,32 @@ class IncrementalBackupUtilTest {
     }
 
     @Test
+    fun `matches accepts identical manifest`() {
+        val hash = "f".repeat(64)
+        val text = IncrementalBackupUtil.serialize(hash, params)
+        org.junit.Assert.assertTrue(IncrementalBackupUtil.matches(text, hash, params))
+    }
+
+    @Test
+    fun `matches rejects changed hash params or corrupt manifest`() {
+        val hash = "f".repeat(64)
+        val text = IncrementalBackupUtil.serialize(hash, params)
+
+        // hash 变化
+        org.junit.Assert.assertFalse(IncrementalBackupUtil.matches(text, "0".repeat(64), params))
+        // 打包参数变化（任一字段）
+        org.junit.Assert.assertFalse(IncrementalBackupUtil.matches(text, hash, params.copy(level = 3)))
+        org.junit.Assert.assertFalse(IncrementalBackupUtil.matches(text, hash, params.copy(compressionType = "TAR_GZIP")))
+        org.junit.Assert.assertFalse(IncrementalBackupUtil.matches(text, hash, params.copy(threads = 4)))
+        org.junit.Assert.assertFalse(IncrementalBackupUtil.matches(text, hash, params.copy(followSymlinks = true)))
+        org.junit.Assert.assertFalse(IncrementalBackupUtil.matches(text, hash, params.copy(exclusionList = listOf("x"))))
+        // 损坏 / 空 manifest 一律按已变化处理
+        org.junit.Assert.assertFalse(IncrementalBackupUtil.matches("", hash, params))
+        org.junit.Assert.assertFalse(IncrementalBackupUtil.matches("garbage", hash, params))
+        org.junit.Assert.assertFalse(IncrementalBackupUtil.matches("v=99\nhash=$hash", hash, params))
+    }
+
+    @Test
     fun `extractHash anchors 64 hex chars`() {
         val hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         assertEquals(hash, IncrementalBackupUtil.extractHash(listOf("$hash  -")))

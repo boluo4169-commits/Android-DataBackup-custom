@@ -30,6 +30,7 @@ import com.xayah.core.util.command.Tar
 import com.xayah.core.util.filesDir
 import com.xayah.core.util.model.ShellResult
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -45,16 +46,21 @@ import com.xayah.core.model.util.CLOUD_SPLIT_HINT_MARK
 /**
  * 一次应用备份的增量上下文：把「源侧判定结果 / 借用来源 / 是否参与增量」打包传给各类型备份。
  *
- * @param enabled false = 本次完全不参与增量（云端）：云端备份是「先写本地暂存 → 再上传」，
- *   若暂存目录因上次任务中断而残留，跳过判定会命中 → **不上传 → 远端主备份缺该类型**。
- *   云端一律全量，从根上杜绝远端缺件。
- * @param refDir preserve 归档后的目录（借用来源）；null = 无可借用
+ * @param enabled false = 本次完全不参与增量：逐类型一律全量重打、不写 manifest。
+ * @param refDir preserve 归档后的本地目录（本地增量借用来源）；null = 无可借用
  * @param decisions 源侧一次性判定产物（[PackagesBackupUtil.evaluateIncremental]），每类型只 walk 一次
+ * @param remoteClient 非空 = 本次是云端备份，增量判定以**远端** manifest 为准。
+ *   本地暂存目录可能残留上次中断任务的旧归档，绝不能拿它判「未变化」，否则会跳过上传导致远端缺件。
+ * @param remoteRefDir preserve 归档后的远端目录；远端命中「未变化」且主目录已被改名时，从该目录把归档迁移回新主目录
+ * @param remoteUnchanged 远端 manifest 与当前源一致的已选中类型集合（由 [PackagesBackupUtil.computeRemoteUnchanged] 算出）
  */
 data class IncrementalContext(
     val enabled: Boolean,
     val refDir: String?,
     val decisions: Map<DataType, IncrementalBackupUtil.SourceState>,
+    val remoteClient: CloudClient? = null,
+    val remoteRefDir: String? = null,
+    val remoteUnchanged: Set<DataType> = emptySet(),
 ) {
     companion object {
         /** 未启用增量时的空上下文：逐类型一律全量重打。 */
@@ -343,6 +349,57 @@ class PackagesBackupUtil @Inject constructor(
         return true
     }
 
+    /**
+     * 远端增量判定（云端备份）：对每个已选中类型，检查远端主目录归档是否存在且 `.manifest` 与当前源一致。
+     *
+     * 与本地 [allTypesUnchanged] 的区别：本地读主目录 manifest，这里读远端文本。
+     * 每类型独立判定并各自兜底：网络/解析异常只让该类型退化为「已变化」（全量重传），
+     * 取消异常必须透传。
+     */
+    suspend fun computeRemoteUnchanged(
+        p: PackageEntity,
+        decisions: Map<DataType, IncrementalBackupUtil.SourceState>,
+        client: CloudClient,
+        mainDir: String,
+    ): Set<DataType> {
+        val result = mutableSetOf<DataType>()
+        for (dataType in ALL_DATA_TYPES) {
+            if (p.getDataSelected(dataType).not()) continue
+            val state = decisions[dataType] ?: continue
+            try {
+                val dst = archiveDstIn(mainDir, dataType, p)
+                val unchanged = if (state.missing) {
+                    // 源目录不存在：原流程不产出新归档（PACKAGE_USER 例外，属异常）。
+                    // 远端已有该类型归档时视为未变化（保留上一份，不重传）。
+                    dataType != DataType.PACKAGE_USER && cloudRepository.existsStrict(client = client, src = dst)
+                } else {
+                    val hash = state.hash ?: continue
+                    cloudRepository.existsStrict(client = client, src = dst) &&
+                        cloudRepository.readRemoteText(client = client, src = IncrementalBackupUtil.manifestPath(dst))
+                            ?.let { IncrementalBackupUtil.matches(it, hash, state.params) } == true
+                }
+                if (unchanged) result.add(dataType)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                log { "computeRemoteUnchanged: type=$dataType failed, treat as changed: ${e.message}" }
+            }
+        }
+        return result
+    }
+
+    /** 「远端全部选中类型均未变化」判定（preserve 归档守卫用，云端版）。 */
+    suspend fun allRemoteTypesUnchanged(p: PackageEntity, remoteUnchanged: Set<DataType>): Boolean {
+        for (dataType in ALL_DATA_TYPES) {
+            if (p.getDataSelected(dataType).not()) continue
+            if (dataType !in remoteUnchanged) {
+                log { "allRemoteTypesUnchanged: type=$dataType changed, archive main backup." }
+                return false
+            }
+        }
+        return true
+    }
+
     /** 某数据类型的归档路径（单个来源，避免各处用不同 ct/目录算路径而错位）。 */
     fun archiveDstIn(dir: String, dataType: DataType, p: PackageEntity) =
         packageRepository.getArchiveDst(dstDir = dir, dataType = dataType, ct = p.indexInfo.compressionType)
@@ -396,33 +453,43 @@ class PackagesBackupUtil @Inject constructor(
         val ct = p.indexInfo.compressionType
         val dst = packageRepository.getArchiveDst(dstDir = dstDir, dataType = dataType, ct = ct)
         var isSuccess: Boolean
+        var skipped = false
         val out = mutableListOf<String>()
         val srcDir = getPackageSourceDir(packageName = packageName, userId = userId)
 
         if (p.getDataSelected(dataType).not()) {
             isSuccess = true
             t.updateInfo(dataType = dataType, state = OperationState.SKIP)
+        } else if (ctx.remoteClient != null && ctx.remoteUnchanged.contains(dataType)) {
+            // 远端 manifest 与当前源一致：远端已有可用归档，跳过打包与上传（上传侧同样按 SKIP 跳过）。
+            isSuccess = true
+            t.updateInfo(dataType = dataType, state = OperationState.SKIP, log = log { "Remote archive has not changed." })
+            return@run ShellResult(code = 0, input = listOf(), out = out)
         } else {
             if (srcDir.isNotEmpty()) {
                 val level = context.readCompressionLevel().first()
                 val threads = context.readCompressionThreads().first()
                 // 源侧判定已在 evaluateIncremental 一次算好（APK 走 maxDepth=1 顶层 walk）。
-                // ctx 未启用增量（云端）时 decisions 为空 → srcHash 恒 null → 一律全量，不写清单。
+                // ctx 未启用增量时 decisions 为空 → srcHash 恒 null → 一律全量，不写清单。
                 val state = ctx.decisions[dataType]
                 val params = state?.params ?: IncrementalBackupUtil.ArchiveParams(ct.name, level, threads, false, listOf())
                 val srcHash = state?.hash?.takeIf { ctx.enabled }
 
                 val sizeBytes = rootService.calculateSize(srcDir)
                 t.updateInfo(dataType = dataType, state = OperationState.PROCESSING, bytes = sizeBytes)
+                // 云端模式只能信远端 manifest：本地暂存目录可能残留上次中断任务的旧归档，
+                // 拿它判「未变化」会跳过打包+上传 → 远端缺件。云端命中一律走 remoteUnchanged 早退。
+                val localIncremental = ctx.remoteClient == null
                 // 路径 1：主目录自身的归档 + manifest 未变化 → 跳过（preserve 关闭时的常规路径）
-                val unchangedInPlace = srcHash != null && rootService.exists(dst) && IncrementalBackupUtil.isUnchanged(rootService, dst, params, srcHash)
+                val unchangedInPlace = localIncremental && srcHash != null && rootService.exists(dst) && IncrementalBackupUtil.isUnchanged(rootService, dst, params, srcHash)
                 // 路径 2：preserve 已把旧主备份归档走 → 旧版未变化则从保护版本继承归档，不重打
-                val refDst = ctx.refDir?.let { archiveDstIn(it, dataType, p) }
-                val reused = unchangedInPlace.not() && srcHash != null && refDst != null && rootService.exists(refDst) &&
+                val refDst = if (localIncremental) ctx.refDir?.let { archiveDstIn(it, dataType, p) } else null
+                val reused = unchangedInPlace.not() && localIncremental && srcHash != null && refDst != null && rootService.exists(refDst) &&
                     IncrementalBackupUtil.isUnchanged(rootService, refDst, params, srcHash) &&
                     IncrementalBackupUtil.tryReuse(rootService, refDst, dst)
                 if (unchangedInPlace || reused) {
                     isSuccess = true
+                    skipped = true
                     t.updateInfo(dataType = dataType, state = OperationState.SKIP)
                     out.add(log { if (reused) "Data has not changed. Reused archive from preserved version." else "Data has not changed." })
                 } else {
@@ -449,7 +516,12 @@ class PackagesBackupUtil @Inject constructor(
                 isSuccess = false
                 out.add(log { "Failed to get apk path of $packageName." })
             }
-            t.updateInfo(dataType = dataType, state = if (isSuccess) OperationState.DONE else OperationState.ERROR, log = out.toLineString())
+            // SKIP 必须保持 SKIP：云端上传侧据此跳过上传，本地也据此在 UI 显示「未变化」
+            t.updateInfo(
+                dataType = dataType,
+                state = if (skipped) null else if (isSuccess) OperationState.DONE else OperationState.ERROR,
+                log = out.toLineString(),
+            )
         }
 
         ShellResult(code = if (isSuccess) 0 else -1, input = listOf(), out = out)
@@ -467,12 +539,18 @@ class PackagesBackupUtil @Inject constructor(
         val ct = p.indexInfo.compressionType
         val dst = packageRepository.getArchiveDst(dstDir = dstDir, dataType = dataType, ct = ct)
         var isSuccess = true
+        var skipped = false
         val out = mutableListOf<String>()
         val srcDir = packageRepository.getDataSrcDir(dataType, userId)
 
         if (p.getDataSelected(dataType).not()) {
             isSuccess = true
             t.updateInfo(dataType = dataType, state = OperationState.SKIP)
+        } else if (ctx.remoteClient != null && ctx.remoteUnchanged.contains(dataType)) {
+            // 远端 manifest 与当前源一致：远端已有可用归档，跳过打包与上传（上传侧同样按 SKIP 跳过）。
+            isSuccess = true
+            t.updateInfo(dataType = dataType, state = OperationState.SKIP, log = log { "Remote archive has not changed." })
+            return@run ShellResult(code = 0, input = listOf(), out = out)
         } else {
             // Check the existence of origin path.
             val src = packageRepository.getDataSrc(srcDir, packageName)
@@ -482,6 +560,14 @@ class PackagesBackupUtil @Inject constructor(
                     out.add(log { "Not exist: $src" })
                     t.updateInfo(dataType = dataType, state = OperationState.ERROR, log = out.toLineString())
                     return@run ShellResult(code = -1, input = listOf(), out = out)
+                }
+                if (ctx.remoteClient != null) {
+                    // 云端：本地暂存归档不参与判定（keepPreviousArchive 只服务本地目录）。
+                    // 远端已有归档的情况在上面 remoteUnchanged 分支已处理；走到这里说明远端也没有该类型归档，
+                    // 与本地「Not exist and skip」一致：应用本就没这类数据，不算失败。
+                    out.add(log { "Not exist and skip: $src" })
+                    t.updateInfo(dataType = dataType, state = OperationState.SKIP, log = out.toLineString())
+                    return@run ShellResult(code = -2, input = listOf(), out = out)
                 }
                 // 源不存在（应用本就没这类数据，或用户已清掉）：**尽量保留上一份归档**。
                 // 不保留的话，preserve 归档掉旧主备份后，新主备份会直接少一项（旧归档只剩在保护版本里），
@@ -528,15 +614,19 @@ class PackagesBackupUtil @Inject constructor(
                 return@run ShellResult(code = -1, input = listOf(), out = out)
             }
             t.updateInfo(dataType = dataType, state = OperationState.PROCESSING, bytes = if (sizeBytes < 0) 0 else sizeBytes)
+            // 云端模式只能信远端 manifest：本地暂存目录可能残留上次中断任务的旧归档，
+            // 拿它判「未变化」会跳过打包+上传 → 远端缺件。云端命中一律走 remoteUnchanged 早退。
+            val localIncremental = ctx.remoteClient == null
             // 路径 1：主目录自身的归档 + manifest 未变化 → 跳过（preserve 关闭时的常规路径）
-            val unchangedInPlace = srcHash != null && rootService.exists(dst) && IncrementalBackupUtil.isUnchanged(rootService, dst, params, srcHash)
+            val unchangedInPlace = localIncremental && srcHash != null && rootService.exists(dst) && IncrementalBackupUtil.isUnchanged(rootService, dst, params, srcHash)
             // 路径 2：preserve 已把旧主备份归档走 → 旧版未变化则从保护版本继承归档，不重打
-            val refDst = ctx.refDir?.let { archiveDstIn(it, dataType, p) }
-            val reused = unchangedInPlace.not() && srcHash != null && refDst != null && rootService.exists(refDst) &&
+            val refDst = if (localIncremental) ctx.refDir?.let { archiveDstIn(it, dataType, p) } else null
+            val reused = unchangedInPlace.not() && localIncremental && srcHash != null && refDst != null && rootService.exists(refDst) &&
                 IncrementalBackupUtil.isUnchanged(rootService, refDst, params, srcHash) &&
                 IncrementalBackupUtil.tryReuse(rootService, refDst, dst)
             if (unchangedInPlace || reused) {
                 isSuccess = true
+                skipped = true
                 t.updateInfo(dataType = dataType, state = OperationState.SKIP)
                 out.add(log { if (reused) "Data has not changed. Reused archive from preserved version." else "Data has not changed." })
             } else {
@@ -586,7 +676,12 @@ class PackagesBackupUtil @Inject constructor(
                 }
             }
 
-            t.updateInfo(dataType = dataType, state = if (isSuccess) OperationState.DONE else OperationState.ERROR, log = out.toLineString())
+            // SKIP 必须保持 SKIP：云端上传侧据此跳过上传，本地也据此在 UI 显示「未变化」
+            t.updateInfo(
+                dataType = dataType,
+                state = if (skipped) null else if (isSuccess) OperationState.DONE else OperationState.ERROR,
+                log = out.toLineString(),
+            )
         }
 
         ShellResult(code = if (isSuccess) 0 else -1, input = listOf(), out = out)
@@ -679,12 +774,23 @@ class PackagesBackupUtil @Inject constructor(
             log { "Cloud upload failed: ${uploadResult.outString.take(500)}" }
         }
 
-        // md5 sidecar 跟随归档上传：云端恢复的完整性校验依赖它（本地打包时已写在归档旁）。
-        // 仅在归档上传成功后补传；sidecar 自身失败只记日志不阻断（恢复侧校验会退化为跳过并留下提示）
-        if (uploadSuccess) runCatching {
-            if (java.io.File("$src.md5").exists()) cloudRepository.upload(client = client, src = "$src.md5", dstDir = dstDir)
-        }.onFailure {
-            log { "Failed to upload md5 sidecar for $src: ${it.message}." }
+        // sidecar 跟随归档上传：md5 供云端恢复完整性校验，manifest 供下次云端增量判定「未变化」。
+        // 主归档上传成功后 CloudRepository.upload 会删掉本地归档本体，但两个 sidecar 仍在本地，可独立补传；
+        // sidecar 自身失败只记日志不阻断（恢复校验退化为跳过 / 下次增量退化为全量重传，无正确性影响）。
+        if (uploadSuccess) {
+            listOf("$src.md5", IncrementalBackupUtil.manifestPath(src)).forEach { sidecar ->
+                try {
+                    if (java.io.File(sidecar).exists()) {
+                        cloudRepository.upload(client = client, src = sidecar, dstDir = dstDir).also { result ->
+                            if (result.isSuccess.not()) log { "Failed to upload sidecar $sidecar: ${result.outString.take(200)}" }
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    log { "Failed to upload sidecar $sidecar: ${e.message}." }
+                }
+            }
         }
     }
 }

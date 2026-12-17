@@ -9,12 +9,12 @@ import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.network.client.CloudClient
 import com.xayah.core.network.client.getCloud
 import com.xayah.core.rootservice.service.RemoteRootService
+import com.xayah.core.util.CloudRestoreCacheUtil
 import com.xayah.core.util.LogUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.SplitUtil
 import com.xayah.core.util.filesDir
 import com.xayah.core.util.model.ShellResult
-import com.xayah.core.util.withLog
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -26,6 +26,7 @@ import java.io.File
 import java.io.IOException
 import java.io.PrintWriter
 import java.io.StringWriter
+import java.util.UUID
 import javax.inject.Inject
 
 class CloudRepository @Inject constructor(
@@ -84,13 +85,29 @@ class CloudRepository @Inject constructor(
         client.exists(src) || splitParts(client = client, src = src).isNotEmpty()
 
     /** 该归档在云端的分卷列表（按名字排序 == 按字节顺序）；无分卷返回空列表 */
-    fun splitParts(client: CloudClient, src: String): List<String> = runCatching {
+    fun splitParts(client: CloudClient, src: String): List<String> =
+        try {
+            splitPartsOrThrow(client = client, src = src)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            emptyList()
+        }
+
+    private fun splitPartsOrThrow(client: CloudClient, src: String): List<String> {
         val name = PathUtil.getFileName(src)
-        client.walkFileTree(PathUtil.getParentPath(src))
+        return client.walkFileTree(PathUtil.getParentPath(src))
             .map { it.pathString }
             .filter { SplitUtil.isPartOf(PathUtil.getFileName(it), name) }
             .sorted()
-    }.getOrDefault(emptyList())
+    }
+
+    /**
+     * 严格存在性：分卷形态也算存在；网络/认证异常不吞掉。
+     * 云端增量与迁移必须用它，避免把「连不上」误判成「不存在」而重传或漏传。
+     */
+    fun existsStrict(client: CloudClient, src: String): Boolean =
+        client.exists(src) || splitPartsOrThrow(client = client, src = src).isNotEmpty()
 
     val clouds = cloudDao.queryFlow().distinctUntilChanged()
 
@@ -196,77 +213,431 @@ class CloudRepository @Inject constructor(
         ShellResult(code = if (isSuccess) 0 else -1, input = listOf(), out = out)
     }
 
+    /** 下载远端小文本文件（.md5/.manifest）；缺失或失败返回 null，取消必须透传。 */
+    suspend fun readRemoteText(client: CloudClient, src: String): String? {
+        val tmpDir = File(context.filesDir(), "cloud_tmp_${UUID.randomUUID()}")
+        return try {
+            if (tmpDir.exists().not() && tmpDir.mkdirs().not()) return null
+            client.download(src = src, dst = tmpDir.path, onDownloading = { _, _ -> })
+            File(tmpDir, PathUtil.getFileName(src)).readText(Charsets.UTF_8)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    /** 从 .md5 文本中取出 32 位十六进制摘要；兼容 md5sum 的 `<hash>  <name>` 格式。 */
+    private fun md5Token(text: String?): String? {
+        val token = text?.trim()?.substringBefore(' ')?.substringBefore('\t')?.lowercase() ?: return null
+        return token.takeIf { it.length == 32 && it.all { c -> c in '0'..'9' || c in 'a'..'f' } }
+    }
+
+    private suspend fun downloadMd5Sidecar(client: CloudClient, src: String, dstDir: String) {
+        try {
+            if (client.exists("$src.md5")) {
+                client.download(src = "$src.md5", dst = dstDir, onDownloading = { _, _ -> })
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            log { "Failed to download md5 sidecar for $src: ${e.message}." }
+        }
+    }
+
+    private fun copyCachedArchive(cacheArchive: File, dstDir: String, srcName: String, expectedMd5: String) {
+        cacheArchive.copyTo(File(dstDir, srcName), overwrite = true)
+        File(dstDir, "$srcName.md5").writeText(expectedMd5, Charsets.UTF_8)
+    }
+
+    private fun directorySize(dir: File): Long = runCatching {
+        if (dir.isFile) dir.length() else dir.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+    }.getOrDefault(0L)
+
+    private data class RemoteArchiveLayout(val totalSize: Long, val split: Boolean)
+
+    /**
+     * 在决定是否写入恢复缓存前，严格探测远端对象的总大小和形态。
+     * 大小未知、读取失败或分卷大小不全都返回 null，调用方必须绕过持久化缓存。
+     */
+    private suspend fun remoteArchiveLayout(client: CloudClient, src: String): RemoteArchiveLayout? {
+        return try {
+            if (client.exists(src)) {
+                val size = client.size(src)
+                if (size > 0L) RemoteArchiveLayout(size, split = false) else null
+            } else {
+                val parts = splitPartsOrThrow(client = client, src = src)
+                if (parts.isEmpty()) return null
+                val sizes = parts.map { client.size(it) }
+                if (sizes.any { it <= 0L }) return null
+                val total = sizes.sum()
+                if (total > 0L) RemoteArchiveLayout(total, split = true) else null
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    /** 清理超过上限的旧恢复缓存；当前正在使用的 entry 永不清理，并为即将写入的对象预留空间。 */
+    private fun enforceCacheLimit(cacheRoot: File, protectedKey: String?, reserveBytes: Long = 0L) {
+        runCatching {
+            val entries = cacheRoot.listFiles()
+                ?.filter { it.isDirectory }
+                ?.map { CloudRestoreCacheUtil.Entry(it.name, directorySize(it), it.lastModified()) }
+                .orEmpty()
+            CloudRestoreCacheUtil.selectEvictions(
+                entries = entries,
+                maxBytes = CloudRestoreCacheUtil.MAX_CACHE_BYTES,
+                protectedKey = protectedKey,
+                reserveBytes = reserveBytes,
+            ).forEach { key -> File(cacheRoot, key).deleteRecursively() }
+        }
+    }
+
+    /** 下载完整归档到目标目录（兼容整档与分卷两种远端形态）。 */
+    private suspend fun downloadArchiveToDir(
+        client: CloudClient,
+        src: String,
+        dstDir: String,
+        onDownloading: (written: Long, total: Long) -> Unit,
+    ) {
+        val srcName = PathUtil.getFileName(src)
+        if (client.exists(src)) {
+            client.download(src = src, dst = dstDir, onDownloading = onDownloading)
+            return
+        }
+
+        val parts = splitPartsOrThrow(client = client, src = src)
+        if (parts.isEmpty()) {
+            throw IOException("Neither $srcName nor its volumes were found in ${PathUtil.getParentPath(src)}.")
+        }
+
+        log { "Found split archive $srcName in ${parts.size} volumes." }
+        val sizes = parts.map { part ->
+            try {
+                client.size(part)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                -1L
+            }
+        }
+        val total = if (sizes.all { it > 0L }) sizes.sum() else -1L
+        var completed = 0L
+        val localParts = mutableListOf<String>()
+        parts.forEachIndexed { index, part ->
+            currentCoroutineContext().ensureActive()
+            val localPath = File(dstDir, PathUtil.getFileName(part)).path
+            client.download(
+                src = part,
+                dst = dstDir,
+                onDownloading = { read, _ -> onDownloading(completed + read, total) },
+            )
+            val actual = File(localPath).length().takeIf { it > 0L } ?: sizes[index].coerceAtLeast(0L)
+            completed += actual
+            localParts.add(localPath)
+        }
+        if (SplitUtil.merge(parts = localParts, dst = File(dstDir, srcName).path).not()) {
+            throw IOException("Failed to merge ${parts.size} volumes into $srcName.")
+        }
+        localParts.forEach { rootService.deleteRecursively(it) }
+        log { "Merged ${parts.size} volumes into $srcName." }
+    }
+
+    /** 整档下载到缓存 entry；校验失败立即删除坏归档，避免下次误命中。 */
+    private suspend fun downloadWholeToCache(
+        client: CloudClient,
+        src: String,
+        entryDir: File,
+        expectedMd5: String,
+        onDownloading: (written: Long, total: Long) -> Unit,
+    ) {
+        val archiveFile = File(entryDir, PathUtil.getFileName(src))
+        archiveFile.delete()
+        try {
+            client.download(src = src, dst = entryDir.path, onDownloading = onDownloading)
+            if (archiveFile.isFile.not() || CloudRestoreCacheUtil.verifyMd5(archiveFile, expectedMd5).not()) {
+                archiveFile.delete()
+                throw IOException("MD5 mismatch after downloading $src.")
+            }
+        } catch (e: CancellationException) {
+            archiveFile.delete()
+            throw e
+        } catch (e: Throwable) {
+            archiveFile.delete()
+            throw e
+        }
+    }
+
+    /**
+     * 分卷下载到持久化 `entry/parts/`，支持逐卷断点续传；合并并校验 MD5 通过后才清理分卷。
+     * 下载/合并失败保留已完成分卷，下一次恢复可以继续；校验失败则删除坏分卷与坏合并产物。
+     */
+    private suspend fun downloadSplitToCache(
+        client: CloudClient,
+        src: String,
+        entryDir: File,
+        expectedMd5: String,
+        onDownloading: (written: Long, total: Long) -> Unit,
+        out: MutableList<String>,
+    ) {
+        val srcName = PathUtil.getFileName(src)
+        val parts = splitPartsOrThrow(client = client, src = src)
+        if (parts.isEmpty()) {
+            throw IOException("Neither $srcName nor its volumes were found in ${PathUtil.getParentPath(src)}.")
+        }
+        val partsDir = File(entryDir, "parts")
+        if (partsDir.exists().not() && partsDir.mkdirs().not()) {
+            throw IOException("Failed to create restore cache parts directory: ${partsDir.path}")
+        }
+
+        log { "Found split archive $srcName in ${parts.size} volumes." }
+        val sizes = parts.map { part ->
+            try {
+                client.size(part)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                -1L
+            }
+        }
+        val total = if (sizes.all { it > 0L }) sizes.sum() else -1L
+        var completed = 0L
+        val localParts = mutableListOf<String>()
+        parts.forEachIndexed { index, part ->
+            currentCoroutineContext().ensureActive()
+            val localFile = File(partsDir, PathUtil.getFileName(part))
+            val remoteSize = sizes[index]
+            if (localFile.isFile && remoteSize > 0L && localFile.length() == remoteSize) {
+                out.add(log { "Resume: skip cached volume ${localFile.name} ($remoteSize bytes)" })
+                completed += localFile.length()
+                onDownloading(completed, total)
+                localParts.add(localFile.path)
+                return@forEachIndexed
+            }
+
+            if (localFile.exists()) localFile.delete()
+            client.download(
+                src = part,
+                dst = partsDir.path,
+                onDownloading = { read, _ -> onDownloading(completed + read, total) },
+            )
+            val actual = localFile.length().takeIf { it > 0L } ?: remoteSize.coerceAtLeast(0L)
+            completed += actual
+            localParts.add(localFile.path)
+        }
+
+        val archiveFile = File(entryDir, srcName)
+        archiveFile.delete()
+        if (SplitUtil.merge(parts = localParts, dst = archiveFile.path).not()) {
+            throw IOException("Failed to merge ${parts.size} volumes into $srcName.")
+        }
+        if (CloudRestoreCacheUtil.verifyMd5(archiveFile, expectedMd5).not()) {
+            // 无法从合并结果定位是哪一卷损坏：保守删除全部分卷，避免下一次继续命中坏缓存。
+            archiveFile.delete()
+            partsDir.deleteRecursively()
+            throw IOException("MD5 mismatch after merging $srcName; cached volumes discarded.")
+        }
+        partsDir.deleteRecursively()
+        log { "Merged ${parts.size} volumes into $srcName and verified MD5." }
+    }
+
+    /**
+     * 云端归档迁移：用于云端增量备份中「源未变化但 preserve 已把旧主备份改名」的场景。
+     * 把保护版本里的归档与 sidecar 复制回当前主目录，避免重新打包上传。
+     *
+     * 失败返回 false，由调用方保守回退为完整备份；sidecar 补传失败只记日志，不影响主归档成功。
+     */
+    suspend fun migrateRemoteArchive(client: CloudClient, srcArchive: String, dstDir: String): Boolean {
+        if (existsStrict(client = client, srcArchive).not()) return false
+        val workDir = File(context.filesDir(), "cloud_migrate_${UUID.randomUUID()}")
+        val archiveDir = File(workDir, "archive")
+        val sidecarDir = File(workDir, "sidecars")
+        try {
+            if (archiveDir.mkdirs().not() || sidecarDir.mkdirs().not()) return false
+            val srcName = PathUtil.getFileName(srcArchive)
+            val manifestText = readRemoteText(client, "$srcArchive.manifest")
+            val md5Text = readRemoteText(client, "$srcArchive.md5")
+
+            if (client.exists(srcArchive)) {
+                client.download(src = srcArchive, dst = archiveDir.path, onDownloading = { _, _ -> })
+            } else {
+                val parts = splitPartsOrThrow(client = client, src = srcArchive)
+                if (parts.isEmpty()) return false
+                val localParts = mutableListOf<String>()
+                parts.forEach { part ->
+                    currentCoroutineContext().ensureActive()
+                    client.download(src = part, dst = archiveDir.path, onDownloading = { _, _ -> })
+                    localParts.add(File(archiveDir, PathUtil.getFileName(part)).path)
+                }
+                if (SplitUtil.merge(parts = localParts, dst = File(archiveDir, srcName).path).not()) {
+                    throw IOException("Failed to merge ${parts.size} volumes into $srcName.")
+                }
+                localParts.forEach { File(it).delete() }
+            }
+
+            val archiveFile = File(archiveDir, srcName)
+            if (archiveFile.isFile.not() || archiveFile.length() <= 0L) return false
+
+            // 目标目录创建失败不直接判死：部分服务端上传时会自动建父目录，让上传结果最终裁决。
+            try {
+                client.mkdirRecursively(dstDir)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                log { "Failed to create migration destination $dstDir: ${e.message}" }
+            }
+
+            val uploadResult = upload(client = client, src = archiveFile.path, dstDir = dstDir)
+            if (uploadResult.isSuccess.not()) {
+                log { "Failed to migrate unchanged archive $srcArchive -> $dstDir: ${uploadResult.outString.take(300)}" }
+                return false
+            }
+
+            val sidecars = mutableListOf<File>()
+            md5Text?.takeIf { it.isNotBlank() }?.let { text ->
+                File(sidecarDir, "$srcName.md5").apply {
+                    writeText(text, Charsets.UTF_8)
+                    sidecars.add(this)
+                }
+            }
+            manifestText?.takeIf { it.isNotBlank() }?.let { text ->
+                File(sidecarDir, "$srcName.manifest").apply {
+                    writeText(text, Charsets.UTF_8)
+                    sidecars.add(this)
+                }
+            }
+            sidecars.forEach { sidecar ->
+                try {
+                    val result = upload(client = client, src = sidecar.path, dstDir = dstDir)
+                    if (result.isSuccess.not()) {
+                        log { "Failed to migrate sidecar ${sidecar.name}: ${result.outString.take(200)}" }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    log { "Failed to migrate sidecar ${sidecar.name}: ${e.message}" }
+                }
+            }
+            log { "Migrated unchanged archive $srcArchive -> $dstDir." }
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            log { "Failed to migrate unchanged archive $srcArchive -> $dstDir: ${e.message}" }
+            return false
+        } finally {
+            workDir.deleteRecursively()
+        }
+    }
+
     suspend fun download(
         client: CloudClient,
         src: String,
         dstDir: String,
         deleteAfterDownloaded: Boolean = true,
         onDownloading: (written: Long, total: Long) -> Unit = { _, _ -> },
+        cacheNamespace: String? = null,
         onDownloaded: suspend (path: String) -> Unit,
-    ): ShellResult =
-        run {
-            log { "Downloading..." }
+    ): ShellResult = run {
+        log { "Downloading..." }
 
-            var code = 0
-            val out = mutableListOf<String>()
-            rootService.deleteRecursively(dstDir)
-            rootService.mkdirs(dstDir)
-            PathUtil.setFilesDirSELinux(context)
+        var code = 0
+        val out = mutableListOf<String>()
+        rootService.deleteRecursively(dstDir)
+        rootService.mkdirs(dstDir)
+        PathUtil.setFilesDirSELinux(context)
 
-            val srcName = PathUtil.getFileName(src)
-            runCatching {
-                if (client.exists(src)) {
-                    client.download(src = src, dst = dstDir, onDownloading = onDownloading)
+        val srcName = PathUtil.getFileName(src)
+        val cacheKey = cacheNamespace?.let { CloudRestoreCacheUtil.cacheKey(it, src) }
+        val remoteMd5Text = if (cacheKey != null) readRemoteText(client, "$src.md5") else null
+        val expectedMd5 = md5Token(remoteMd5Text)
+        val cacheRoot = File(context.filesDir(), "cloud_restore_cache")
+        val layout = if (cacheKey != null && expectedMd5 != null) remoteArchiveLayout(client, src) else null
+        // 分卷缓存会同时经历“分卷 + 合并文件”，因此其峰值预算按两倍对象大小计算。
+        val cacheBudget = if (layout?.split == true) CloudRestoreCacheUtil.MAX_CACHE_BYTES / 2 else CloudRestoreCacheUtil.MAX_CACHE_BYTES
+        val useCache = cacheKey != null && expectedMd5 != null && layout != null &&
+            CloudRestoreCacheUtil.canCache(layout.totalSize, cacheBudget) && (cacheRoot.exists() || cacheRoot.mkdirs())
+
+        try {
+            currentCoroutineContext().ensureActive()
+            if (useCache) {
+                val key = cacheKey!!
+                val md5 = expectedMd5!!
+                val entryDir = File(cacheRoot, key)
+                if (entryDir.exists() && CloudRestoreCacheUtil.canCache(directorySize(entryDir), CloudRestoreCacheUtil.MAX_CACHE_BYTES).not()) {
+                    entryDir.deleteRecursively()
+                }
+                val cachedArchive = File(entryDir, srcName)
+                if (cachedArchive.isFile && CloudRestoreCacheUtil.verifyMd5(cachedArchive, md5)) {
+                    log { "Restore cache hit: $srcName" }
+                    copyCachedArchive(cachedArchive, dstDir, srcName, md5)
                 } else {
-                    // 分卷归档：整档不存在 → 按序下载各卷再合并成完整归档。
-                    // 后续 .md5 校验、解压链路完全不变（md5 一直是整档的校验值）。
-                    val parts = splitParts(client = client, src = src)
-                    if (parts.isEmpty())
-                        throw IOException("Neither $srcName nor its volumes were found in ${PathUtil.getParentPath(src)}.")
-
-                    log { "Found split archive $srcName in ${parts.size} volumes." }
-                    val total = parts.sumOf { client.size(it) }
-                    var downloaded = 0L
-                    val localParts = mutableListOf<String>()
-                    parts.forEach { part ->
-                        client.download(
-                            src = part,
-                            dst = dstDir,
-                            onDownloading = { read, _ -> onDownloading(downloaded + read, total) }
-                        )
-                        downloaded += client.size(part)
-                        localParts.add("$dstDir/${PathUtil.getFileName(part)}")
+                    // 未命中或残留不完整缓存时先移除当前 entry，再按预留空间淘汰旧项。
+                    // 否则当前目录会同时被计入已用量和预留量，甚至被 protectedKey=null 误删。
+                    entryDir.deleteRecursively()
+                    val reserveBytes = if (layout!!.split) layout.totalSize * 2L else layout.totalSize
+                    enforceCacheLimit(cacheRoot, protectedKey = key, reserveBytes = reserveBytes)
+                    if (entryDir.mkdirs().not()) {
+                        throw IOException("Failed to create restore cache entry: ${entryDir.path}")
                     }
-
-                    if (SplitUtil.merge(parts = localParts, dst = "$dstDir/$srcName").not())
-                        throw IOException("Failed to merge ${parts.size} volumes into $srcName.")
-                    localParts.forEach { rootService.deleteRecursively(it) }
-                    log { "Merged ${parts.size} volumes into $srcName." }
+                    if (client.exists(src)) {
+                        downloadWholeToCache(client = client, src = src, entryDir = entryDir, expectedMd5 = md5, onDownloading = onDownloading)
+                        File(entryDir, "parts").deleteRecursively()
+                    } else {
+                        downloadSplitToCache(
+                            client = client,
+                            src = src,
+                            entryDir = entryDir,
+                            expectedMd5 = md5,
+                            onDownloading = onDownloading,
+                            out = out,
+                        )
+                    }
+                    if (CloudRestoreCacheUtil.canCache(directorySize(entryDir), CloudRestoreCacheUtil.MAX_CACHE_BYTES)) {
+                        copyCachedArchive(File(entryDir, srcName), dstDir, srcName, md5)
+                    } else {
+                        // 远端声明的大小与实际不一致时，已下载内容绝不留在持久化缓存中；直接搬到恢复目标。
+                        entryDir.deleteRecursively()
+                        val downloaded = File(dstDir, srcName)
+                        if (downloaded.isFile.not()) {
+                            downloadArchiveToDir(client = client, src = src, dstDir = dstDir, onDownloading = onDownloading)
+                        }
+                        downloadMd5Sidecar(client = client, src = src, dstDir = dstDir)
+                    }
                 }
-            }.onFailure {
-                code = -2
-                if (it.localizedMessage != null)
-                    out.add(log { it.localizedMessage!! })
-            }
-
-            if (code == 0) {
-                // 云端归档的 md5 sidecar 一并下载（存在才下）：恢复侧 ChecksumUtil.verify 依赖它，
-                // 没有它校验会静默跳过，损坏的归档将无告警地被恢复
-                runCatching {
-                    if (client.exists("$src.md5")) client.download(src = "$src.md5", dst = dstDir, onDownloading = { _, _ -> })
-                }.withLog()
-                onDownloaded("$dstDir/${PathUtil.getFileName(src)}")
+                if (entryDir.exists()) {
+                    entryDir.setLastModified(System.currentTimeMillis())
+                    enforceCacheLimit(cacheRoot, protectedKey = key)
+                }
             } else {
-                out.add(log { "Failed to download $src." })
+                downloadArchiveToDir(client = client, src = src, dstDir = dstDir, onDownloading = onDownloading)
+                downloadMd5Sidecar(client = client, src = src, dstDir = dstDir)
             }
-            if (deleteAfterDownloaded)
-                rootService.deleteRecursively(dstDir).also { result ->
-                    code = if (result) code else -1
-                    if (result.not()) out.add(log { "Failed to delete $dstDir." })
-                }
-
-            ShellResult(code = code, input = listOf(), out = out)
+            onDownloaded("$dstDir/$srcName")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            code = -2
+            if (e.localizedMessage != null) out.add(log { e.localizedMessage!! })
         }
+
+        if (code != 0) {
+            out.add(log { "Failed to download $src." })
+        }
+        if (deleteAfterDownloaded) {
+            rootService.deleteRecursively(dstDir).also { result ->
+                code = if (result) code else -1
+                if (result.not()) out.add(log { "Failed to delete $dstDir." })
+            }
+        }
+
+        ShellResult(code = code, input = listOf(), out = out)
+    }
 
     suspend fun getClient(name: String? = null): Pair<CloudClient, CloudEntity> {
         val entity = queryByName(name ?: context.readCloudActivatedAccountName().first())

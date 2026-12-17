@@ -82,13 +82,22 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
 
     override suspend fun backup(m: MediaEntity, r: MediaEntity?, t: TaskDetailMediaEntity, dstDir: String, beforeCompress: suspend () -> Unit) {
         val remoteFileDir = getRemoteFileDir(m.archivesRelativeDir)
+        val remoteArchive = mMediaRepo.getArchiveDst(
+            dstDir = remoteFileDir,
+            ct = m.indexInfo.compressionType,
+        )
 
-        // allowIncremental=false：云端不参与增量。云端若命中「未变化跳过」，紧随其后的上传会被跳过
-        // （见下方 state != SKIP 判定），而远端此时没有该归档 → 远端缺件。
-        // 因此每备一次都会走「要重打」分支 → 开「保留历史备份」时每备一次必多一个版本，
-        // 上限清理（afterPostProcessing）必须生效，设置页也已加容量提示。
+        // 云端增量：按远端归档旁的 .manifest 判定「未变化」。命中时 backupMedia 直接 SKIP
+        // （不归档旧版本、不执行 tar），紧随其后的上传也一并跳过；否则照常重打并上传。
         val result = mMediumBackupUtil.backupMedia(
-            m = m, t = t, r = r, dstDir = dstDir, allowIncremental = false, beforeCompress = beforeCompress,
+            m = m,
+            t = t,
+            r = r,
+            dstDir = dstDir,
+            allowIncremental = true,
+            remoteClient = mClient,
+            remoteArchive = remoteArchive,
+            beforeCompress = beforeCompress,
         )
         if (result.isSuccess && t.mediaInfo.state != OperationState.SKIP) {
             mMediumBackupUtil.upload(client = mClient, m = m, t = t, srcDir = dstDir, dstDir = remoteFileDir)

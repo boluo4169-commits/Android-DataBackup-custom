@@ -20,15 +20,19 @@ import com.xayah.core.model.util.get
 import com.xayah.core.network.client.CloudClient
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.service.util.CommonBackupUtil
+import com.xayah.core.service.util.IncrementalBackupUtil
 import com.xayah.core.service.util.IncrementalContext
 import com.xayah.core.service.util.PackagesBackupUtil
 import com.xayah.core.util.DateUtil
 import com.xayah.core.util.PathUtil
 import dagger.hilt.android.AndroidEntryPoint
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
 import javax.inject.Inject
 import kotlin.coroutines.coroutineContext
 
@@ -84,6 +88,11 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
 
     private fun getRemoteAppDir(archivesRelativeDir: String) = "${mRemoteAppsDir}/${archivesRelativeDir}"
 
+    // WebDAV 非 404 会抛异常，FTP 断连可能静默返回 false；无法确认存在时一律按不存在处理，
+    // 让增量判定保守退化为全量备份，绝不因探测失败漏传。
+    private fun remoteExists(path: String): Boolean =
+        runCatching { mClient.exists(path) }.getOrDefault(false)
+
     // 「云端目录名不含中文」开关：开启后云端目录走 legacyArchivesRelativeDir（纯包名），
     // 避免不支持 UTF-8 文件名的 FTP/网盘服务器出现乱码目录甚至上传失败。本地目录名不受影响。
     override suspend fun resolveArchiveRelativeDir(p: PackageEntity): String =
@@ -94,17 +103,77 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     }
 
     /**
-     * 云端不参与增量：见 [mIncrementalEnabled] 说明。云端若命中「未变化跳过」，上传会被连带跳过，
-     * 而远端新主备份目录此时是空的 → 远端缺件。
+     * 云端同样支持增量，但必须基于远端 manifest 判定（[mRemoteIncremental] = true）。
+     * 未变化类型若已随 preserve 归档，则从远端保护版本迁回新主目录，不重新打包上传。
      */
-    override val mIncrementalEnabled: Boolean = false
+    override val mIncrementalEnabled: Boolean = true
+    override val mRemoteIncremental: Boolean = true
+
+    override suspend fun resolveMainBackupDir(existingMain: PackageEntity): String? {
+        val srcNew = "${mRemoteAppsDir}/${existingMain.archivesRelativeDir}"
+        val srcLegacy = "${mRemoteAppsDir}/${existingMain.legacyArchivesRelativeDir}"
+        return if (remoteExists(srcNew)) srcNew
+        else if (remoteExists(srcLegacy)) srcLegacy
+        else null
+    }
+
+    override suspend fun resolveCurrentRemoteMainDir(p: PackageEntity): String? {
+        val dir = getRemoteAppDir(resolveArchiveRelativeDir(p))
+        return dir.takeIf { remoteExists(it) }
+    }
+
+    override suspend fun computeRemoteUnchangedTypes(
+        p: PackageEntity,
+        decisions: Map<DataType, IncrementalBackupUtil.SourceState>,
+        mainDir: String,
+    ): Set<DataType> = mPackagesBackupUtil.computeRemoteUnchanged(
+        p = p,
+        decisions = decisions,
+        client = mClient,
+        mainDir = mainDir,
+    )
+
+    override suspend fun buildIncrementalContext(
+        decisions: Map<DataType, IncrementalBackupUtil.SourceState>,
+        refDir: String?,
+        remoteUnchanged: Set<DataType>,
+    ): IncrementalContext = IncrementalContext(
+        enabled = true,
+        refDir = refDir,
+        decisions = decisions,
+        remoteClient = mClient,
+        remoteRefDir = refDir,
+        remoteUnchanged = remoteUnchanged,
+    )
 
     override suspend fun backup(type: DataType, p: PackageEntity, r: PackageEntity?, t: TaskDetailPackageEntity, dstDir: String, ctx: IncrementalContext) {
         val remoteAppDir = getRemoteAppDir(resolveArchiveRelativeDir(p))
-        val result = if (type == DataType.PACKAGE_APK) {
-            mPackagesBackupUtil.backupApk(p = p, t = t, r = r, dstDir = dstDir, ctx = ctx)
+        if (type in ctx.remoteUnchanged) {
+            val remoteRefDir = ctx.remoteRefDir
+            if (remoteRefDir == null) {
+                // 远端主目录中的归档与当前源一致，原地保留即可。
+                t.update(dataType = type, state = OperationState.SKIP, progress = 1f)
+                t.update(processingIndex = t.processingIndex + 1)
+                return
+            }
+            val srcArchive = mPackagesBackupUtil.archiveDstIn(remoteRefDir, type, p)
+            if (mCloudRepo.migrateRemoteArchive(client = mClient, srcArchive = srcArchive, dstDir = remoteAppDir)) {
+                t.update(dataType = type, state = OperationState.SKIP, progress = 1f)
+                t.update(processingIndex = t.processingIndex + 1)
+                return
+            }
+            log { "Failed to migrate unchanged archive for $type, fallback to full backup." }
+        }
+        // 迁移失败的类型必须从 remoteUnchanged 移除，否则 backupApk/backupData 会再次直接 SKIP。
+        val effectiveCtx = if (type in ctx.remoteUnchanged) {
+            ctx.copy(remoteUnchanged = ctx.remoteUnchanged - type)
         } else {
-            mPackagesBackupUtil.backupData(p = p, t = t, r = r, dataType = type, dstDir = dstDir, ctx = ctx)
+            ctx
+        }
+        val result = if (type == DataType.PACKAGE_APK) {
+            mPackagesBackupUtil.backupApk(p = p, t = t, r = r, dstDir = dstDir, ctx = effectiveCtx)
+        } else {
+            mPackagesBackupUtil.backupData(p = p, t = t, r = r, dataType = type, dstDir = dstDir, ctx = effectiveCtx)
         }
         if (result.isSuccess && t.get(type).state != OperationState.SKIP) {
             mPackagesBackupUtil.upload(client = mClient, p = p, t = t, dataType = type, srcDir = dstDir, dstDir = remoteAppDir)
@@ -177,15 +246,15 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     }
 
     // 修复：保留历史备份在云场景失效。归档旧主备份需在远程执行 rename，否则旧备份被新备份上传覆盖。
-    // 返回 null：云端无本地可借用的归档（增量「继承」只对本地生效）
+    // 返回归档后的远端目录：未变化类型据此从保护版本迁移回新主目录；失败返回 null，由调用方回退全量。
     override suspend fun archiveMainBackup(existingMain: PackageEntity): String? {
         // 定位现存主备份的真实路径：先按新（应用名_包名）找，再回退旧（纯包名），
         // 这样无论「云端目录仅用包名」开关处于哪种状态都能命中现有目录。
         val srcNew = "${mRemoteAppsDir}/${existingMain.archivesRelativeDir}"
         val srcLegacy = "${mRemoteAppsDir}/${existingMain.legacyArchivesRelativeDir}"
-        val isLegacy = !mClient.exists(srcNew) && mClient.exists(srcLegacy)
+        val isLegacy = !remoteExists(srcNew) && remoteExists(srcLegacy)
         val src = if (isLegacy) srcLegacy else srcNew
-        if (!mClient.exists(src)) return null
+        if (!remoteExists(src)) return null
 
         // 归档必须落在**源目录自身的父目录**下（即 src 后追加 @preserveId）。
         // 若按 archivesRelativeDir 算目标，开关在两次备份间翻转时会变成跨父目录 rename，
@@ -194,21 +263,73 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         var preserveId = DateUtil.getPreserveTimestamp()
         var archived = existingMain.copy(indexInfo = existingMain.indexInfo.copy(preserveId = preserveId))
         var dst = "${mRemoteAppsDir}/${preserveArchiveRelativeDir(srcRel, preserveId)}"
-        while (mClient.exists(dst)) {
+        while (remoteExists(dst)) {
             preserveId = DateUtil.nextPreserveTimestamp(preserveId)
             archived = existingMain.copy(indexInfo = existingMain.indexInfo.copy(preserveId = preserveId))
             dst = "${mRemoteAppsDir}/${preserveArchiveRelativeDir(srcRel, preserveId)}"
         }
 
-        // 写新 config（preserveId 已更新）到本地临时目录，上传到远程 src，再远程改名
-        val tmpDir = mPathUtil.getCloudTmpDir()
-        val tmpJsonPath = PathUtil.getPackageRestoreConfigDst(tmpDir)
-        mRootService.writeJson(data = archived, dst = tmpJsonPath)
-        mCloudRepo.upload(client = mClient, src = tmpJsonPath, dstDir = src)
-        mRootService.deleteRecursively(tmpDir)
-        mClient.renameTo(src, dst)
-        mPackageDao.upsert(archived)
-        return null
+        // 使用本任务独占的临时目录：绝不复用/删除整个云端暂存目录，避免并发或失败时误删其他暂存文件。
+        val tmpDir = File(
+            mContext.cacheDir,
+            "preserve_${System.currentTimeMillis()}_${UUID.randomUUID()}",
+        )
+        try {
+            if (tmpDir.mkdirs().not()) {
+                log { "Failed to create preserve temp dir: ${tmpDir.path}" }
+                return null
+            }
+            val tmpJsonPath = PathUtil.getPackageRestoreConfigDst(tmpDir.path)
+            val writeResult = mRootService.writeJson(data = archived, dst = tmpJsonPath)
+            if (writeResult.isSuccess.not()) {
+                log { "Failed to write archived config for $src: ${writeResult.outString}" }
+                return null
+            }
+            val uploadResult = mCloudRepo.upload(client = mClient, src = tmpJsonPath, dstDir = src)
+            if (uploadResult.isSuccess.not()) {
+                log { "Failed to upload archived config to $src: ${uploadResult.outString.take(300)}" }
+                return null
+            }
+
+            var renamed = false
+            try {
+                mClient.renameTo(src, dst)
+                renamed = true
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                log { "Failed to rename archived cloud backup: $src -> $dst: ${e.message}" }
+            }
+            if (renamed.not()) {
+                // rename 失败：src 仍在原位，但 config 已被改成 archived；尽量写回原记录，
+                // 避免主目录被扫描成 preserveId 非 0 的幽灵历史版本。
+                try {
+                    val restoreWrite = mRootService.writeJson(data = existingMain, dst = tmpJsonPath)
+                    if (restoreWrite.isSuccess) {
+                        val restoreUpload = mCloudRepo.upload(client = mClient, src = tmpJsonPath, dstDir = src)
+                        if (restoreUpload.isSuccess.not()) {
+                            log { "Failed to restore config for $src: ${restoreUpload.outString.take(300)}" }
+                        }
+                    } else {
+                        log { "Failed to write original config for $src: ${restoreWrite.outString}" }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    log { "Failed to restore config for $src: ${e.message}" }
+                }
+                return null
+            }
+            mPackageDao.upsert(archived)
+            return dst
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            log { "Failed to archive main cloud backup $src: ${e.message}" }
+            return null
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 
     // 修复：清理超量旧归档需在远程执行删除，否则远程旧版本不会被真正删除
@@ -218,9 +339,11 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         // FTP 的 exists() 断连时静默返回 false 会让远端旧目录变成幽灵。重建短连接再删。
         var removed = false
         mCloudRepo.withClient(name = mCloudEntity.name) { client, _ ->
-            val dir = if (client.exists(dirNew)) dirNew else "${mRemoteAppsDir}/${old.legacyArchivesRelativeDir}"
-            if (client.exists(dir)) client.deleteRecursively(dir)
-            removed = client.exists(dir).not()
+            val dir = if (runCatching { client.exists(dirNew) }.getOrDefault(false)) dirNew
+            else "${mRemoteAppsDir}/${old.legacyArchivesRelativeDir}"
+            if (runCatching { client.exists(dir) }.getOrDefault(false)) client.deleteRecursively(dir)
+            // 删除后的复查无法确认时按「仍存在」处理，保留 DB 记录，避免产生幽灵版本。
+            removed = runCatching { client.exists(dir) }.getOrDefault(true).not()
         }
         if (removed) {
             mPackageDao.delete(old.id)

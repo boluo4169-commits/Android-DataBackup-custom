@@ -300,7 +300,12 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
                 } else {
                     media.update(state = OperationState.ERROR)
                 }
-                media.update(state = if (media.isSuccess) OperationState.DONE else OperationState.ERROR)
+                val finalState = when {
+                    media.mediaInfo.state == OperationState.SKIP -> OperationState.SKIP
+                    media.isSuccess -> OperationState.DONE
+                    else -> OperationState.ERROR
+                }
+                media.update(state = finalState)
             }
             mTaskEntity.update(processingIndex = mTaskEntity.processingIndex + 1)
         }

@@ -56,6 +56,9 @@ class PackageRepository @Inject constructor(
         msg
     }
 
+    private fun isArchiveSidecar(path: String): Boolean =
+        path.endsWith(".md5") || path.endsWith(".manifest")
+
     suspend fun getPackage(packageName: String, opType: OpType, userId: Int) = packageDao.query(packageName, opType, userId)
     fun queryPackagesFlow(opType: OpType, blocked: Boolean) = packageDao.queryPackagesFlow(opType, blocked).distinctUntilChanged()
     suspend fun queryPackages(opType: OpType, blocked: Boolean) = packageDao.queryPackages(opType, blocked)
@@ -533,7 +536,7 @@ class PackageRepository @Inject constructor(
         val packageManager = context.packageManager
         val appsDir = pathUtil.getLocalBackupAppsDir()
         // .md5 校验文件不是归档，跳过：避免逐文件打印无意义的 Classifying 日志
-        val pathList = rootService.walkFileTree(appsDir).filterNot { it.pathString.endsWith(".md5") }
+        val pathList = rootService.walkFileTree(appsDir).filterNot { isArchiveSidecar(it.pathString) }
         val typedPathSet = mutableSetOf<String>()
         BaseUtil.mkdirs(context.iconDir())
         log { "Total paths count: ${pathList.size}" }
@@ -658,7 +661,7 @@ class PackageRepository @Inject constructor(
                 )
 
                 // .md5 校验文件不是归档，跳过：否则每种类型都会白打 "Dumping xxx" 与 "Failed to parse" 两行日志
-                val archives = rootService.walkFileTree(dir).filterNot { it.pathString.endsWith(".md5") }
+                val archives = rootService.walkFileTree(dir).filterNot { isArchiveSidecar(it.pathString) }
 
                 archives.forEach { archivePath ->
                     // For each archive
@@ -769,7 +772,7 @@ class PackageRepository @Inject constructor(
         onMsgUpdate(log { "Reloading..." })
         val filesDir = pathUtil.getLocalBackupFilesDir()
         // .md5 校验文件不是归档，跳过：避免逐文件打印无意义的 Classifying 日志
-        val pathList = rootService.walkFileTree(filesDir).filterNot { it.pathString.endsWith(".md5") }
+        val pathList = rootService.walkFileTree(filesDir).filterNot { isArchiveSidecar(it.pathString) }
         val typedPathSet = mutableSetOf<String>()
         log { "Total paths count: ${pathList.size}" }
 
@@ -851,7 +854,7 @@ class PackageRepository @Inject constructor(
                 )
 
                 // .md5 校验文件不是归档，跳过：否则每种类型都会白打 "Dumping xxx" 与 "Failed to parse" 两行日志
-                val archives = rootService.walkFileTree(dir).filterNot { it.pathString.endsWith(".md5") }
+                val archives = rootService.walkFileTree(dir).filterNot { isArchiveSidecar(it.pathString) }
 
                 archives.forEach { archivePath ->
                     // For each archive
@@ -892,7 +895,7 @@ class PackageRepository @Inject constructor(
                 val packageManager = context.packageManager
                 val appsDir = pathUtil.getCloudRemoteAppsDir(cloudEntity.remote)
                 // .md5 校验文件不是归档，跳过：避免逐文件打印无意义的 Classifying 日志
-                val pathList = client.walkFileTree(appsDir).filterNot { it.pathString.endsWith(".md5") }
+                val pathList = client.walkFileTree(appsDir).filterNot { isArchiveSidecar(it.pathString) }
                 val typedPathSet = mutableSetOf<String>()
                 BaseUtil.mkdirs(context.iconDir())
                 log { "Total paths count: ${pathList.size}" }
@@ -1019,7 +1022,7 @@ class PackageRepository @Inject constructor(
                         )
 
                         // .md5 校验文件不是归档，跳过：否则每种类型都会白打 "Dumping xxx" 与 "Failed to parse" 两行日志
-                        val archives = client.walkFileTree(dir).filterNot { it.pathString.endsWith(".md5") }
+                        val archives = client.walkFileTree(dir).filterNot { isArchiveSidecar(it.pathString) }
 
                         archives.forEach { archivePath ->
                             // For each archive
@@ -1153,7 +1156,7 @@ class PackageRepository @Inject constructor(
                 onMsgUpdate(log { "Reloading..." })
                 val filesDir = pathUtil.getCloudRemoteFilesDir(cloudEntity.remote)
                 // .md5 校验文件不是归档，跳过：避免逐文件打印无意义的 Classifying 日志
-                val pathList = client.walkFileTree(filesDir).filterNot { it.pathString.endsWith(".md5") }
+                val pathList = client.walkFileTree(filesDir).filterNot { isArchiveSidecar(it.pathString) }
                 val typedPathSet = mutableSetOf<String>()
                 log { "Total paths count: ${pathList.size}" }
 
@@ -1239,7 +1242,7 @@ class PackageRepository @Inject constructor(
                         )
 
                         // .md5 校验文件不是归档，跳过：否则每种类型都会白打 "Dumping xxx" 与 "Failed to parse" 两行日志
-                        val archives = client.walkFileTree(dir).filterNot { it.pathString.endsWith(".md5") }
+                        val archives = client.walkFileTree(dir).filterNot { isArchiveSidecar(it.pathString) }
 
                         archives.forEach { archivePath ->
                             // For each archive

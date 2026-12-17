@@ -74,7 +74,7 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
 
     override suspend fun restore(type: DataType, userId: Int, p: PackageEntity, t: TaskDetailPackageEntity, srcDir: String) {
         val remoteAppDir = getRemoteAppDir(p)
-        mPackagesRestoreUtil.download(client = mClient, p = p, t = t, dataType = type, srcDir = remoteAppDir, dstDir = srcDir) { mP, mT, _, mPath ->
+        mPackagesRestoreUtil.download(client = mClient, p = p, t = t, dataType = type, srcDir = remoteAppDir, dstDir = srcDir, cacheNamespace = "${mCloudEntity.name}|$remoteAppDir") { mP, mT, _, mPath ->
             if (type == DataType.PACKAGE_APK) {
                 mPackagesRestoreUtil.restoreApk(userId = userId, p = mP, t = mT, srcDir = mPath)
             } else {

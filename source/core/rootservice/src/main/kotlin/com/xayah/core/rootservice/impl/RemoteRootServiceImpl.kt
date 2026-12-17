@@ -22,6 +22,9 @@ import android.os.StatFs
 import android.os.UserHandle
 import android.os.UserHandleHidden
 import android.os.UserManagerHidden
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
 import android.view.SurfaceControlHidden
 import androidx.core.content.pm.PermissionInfoCompat
 import com.android.server.display.DisplayControl
@@ -31,17 +34,20 @@ import com.xayah.core.hiddenapi.castTo
 import com.xayah.core.model.database.PackagePermission
 import com.xayah.core.rootservice.IRemoteRootService
 import com.xayah.core.rootservice.parcelables.PathParcelable
+import com.xayah.core.rootservice.parcelables.SnapshotEntryParcelable
 import com.xayah.core.rootservice.parcelables.StatFsParcelable
 import com.xayah.core.rootservice.parcelables.StorageStatsParcelable
 import com.xayah.core.rootservice.util.ExceptionUtil.tryOn
 import com.xayah.core.rootservice.util.ExceptionUtil.tryWithBoolean
 import com.xayah.core.rootservice.util.SsaidUtil
+import com.xayah.core.util.FileSnapshotChainUtil
 import com.xayah.core.util.FileUtil
 import com.xayah.core.util.HashUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.command.BaseUtil.setAllPermissions
 import com.xayah.libnative.NativeLib
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.nio.file.FileVisitResult
 import java.nio.file.Files
@@ -49,10 +55,12 @@ import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.SimpleFileVisitor
 import java.nio.file.attribute.BasicFileAttributes
+import java.security.MessageDigest
 import kotlin.io.path.pathString
 
 internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRootService.Stub() {
     private val lock = Any()
+    private val HEX_DIGITS = "0123456789abcdef".toCharArray()
     private var systemContext: Context
     private var packageManager: PackageManager
     private var packageManagerHidden: PackageManagerHidden
@@ -450,6 +458,485 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         )
     }
 
+    /**
+     * 严格扫描：任何目录读取、lstat、readlink 或非法条目类型都会使整次扫描失败，
+     * 返回 Parcel 中先写成功标志和错误信息，再写条目列表。不会把异常伪装成空目录。
+     */
+    override fun scanFileTreeStrict(path: String): ParcelFileDescriptor =
+        scanFileTreeStrictWithFilters(path, emptyArray(), emptyArray())
+
+    override fun scanFileTreeStrictWithFilters(
+        path: String,
+        prunedRelativeDirs: Array<String>?,
+        excludedPatterns: Array<String>?,
+    ): ParcelFileDescriptor = synchronized(lock) {
+        var ok = true
+        var error: String? = null
+        var entries: List<SnapshotEntryParcelable> = emptyList()
+        try {
+            entries = scanFileTreeStrictInternal(
+                path = path,
+                prunedRelativeDirs = prunedRelativeDirs?.toList().orEmpty(),
+                excludedPatterns = excludedPatterns?.toList().orEmpty(),
+            )
+        } catch (t: Throwable) {
+            ok = false
+            error = t.message ?: t.javaClass.simpleName
+        }
+        writeToParcel { parcel ->
+            parcel.writeBoolean(ok)
+            parcel.writeString(error)
+            parcel.writeTypedList(entries)
+        }
+    }
+
+    private data class CompiledGlob(
+        val regex: Regex,
+        val basenameOnly: Boolean,
+    )
+
+    private fun normalizeRelativeFilter(path: String): String? {
+        val normalized = path.replace('\\', '/').trim().trim('/')
+        if (normalized.isEmpty()) return null
+        val parts = normalized.split('/').filter { it.isNotEmpty() && it != "." }
+        if (parts.isEmpty() || parts.any { it == ".." }) return null
+        return parts.joinToString("/")
+    }
+
+    private fun compileSnapshotGlob(pattern: String): CompiledGlob? {
+        val normalized = normalizeRelativeFilter(pattern) ?: return null
+        val body = StringBuilder()
+        var index = 0
+        while (index < normalized.length) {
+            val c = normalized[index]
+            when (c) {
+                '*' -> {
+                    while (index + 1 < normalized.length && normalized[index + 1] == '*') index++
+                    body.append(".*")
+                }
+                '?' -> body.append('.')
+                '[' -> {
+                    val close = normalized.indexOf(']', index + 1)
+                    if (close < 0) {
+                        body.append("\\[")
+                    } else {
+                        val content = normalized.substring(index + 1, close)
+                        if (content.isEmpty()) {
+                            body.append("\\[\\]")
+                        } else {
+                            body.append('[')
+                            var i = 0
+                            if (content[0] == '!' || content[0] == '^') {
+                                body.append('^')
+                                i = 1
+                            }
+                            while (i < content.length) {
+                                when (val ch = content[i]) {
+                                    '\\' -> body.append("\\\\")
+                                    ']' -> body.append("\\]")
+                                    '[' -> body.append("\\[")
+                                    '^' -> if (i == 0) body.append("\\^") else body.append('^')
+                                    else -> body.append(ch)
+                                }
+                                i++
+                            }
+                            body.append(']')
+                        }
+                        index = close
+                    }
+                }
+                else -> {
+                    if (c in "\\.^$|(){}+") body.append('\\')
+                    body.append(c)
+                }
+            }
+            index++
+        }
+        val basenameOnly = '/' !in normalized
+        return CompiledGlob(Regex("^$body$"), basenameOnly)
+    }
+
+    private fun isPrunedDirectory(relative: String, prunedRelativeDirs: Set<String>): Boolean =
+        prunedRelativeDirs.any { dir -> relative == dir || relative.startsWith("$dir/") }
+
+    private fun isExcludedByGlob(relative: String, basename: String, globs: List<CompiledGlob>): Boolean =
+        globs.any { glob ->
+            glob.regex.matches(relative) || (glob.basenameOnly && glob.regex.matches(basename))
+        }
+
+    private fun scanFileTreeStrictInternal(
+        path: String,
+        prunedRelativeDirs: List<String> = emptyList(),
+        excludedPatterns: List<String> = emptyList(),
+    ): List<SnapshotEntryParcelable> {
+        if (path.isBlank()) throw IOException("Empty scan root")
+        val root = File(path)
+        val rootStat = Os.lstat(root.absolutePath)
+        if (!OsConstants.S_ISDIR(rootStat.st_mode)) {
+            throw IOException("Scan root is not a directory: ${root.absolutePath}")
+        }
+        val pruned = prunedRelativeDirs.mapNotNull(::normalizeRelativeFilter).toSet()
+        val globs = excludedPatterns.mapNotNull(::compileSnapshotGlob)
+        val result = mutableListOf<SnapshotEntryParcelable>()
+        scanDirectoryStrict(root, prefix = "", result = result, prunedRelativeDirs = pruned, excludedGlobs = globs)
+        return result.sortedBy { it.path }
+    }
+
+    private fun scanDirectoryStrict(
+        dir: File,
+        prefix: String,
+        result: MutableList<SnapshotEntryParcelable>,
+        prunedRelativeDirs: Set<String>,
+        excludedGlobs: List<CompiledGlob>,
+    ) {
+        val children = dir.listFiles() ?: throw IOException("Failed to list directory: ${dir.absolutePath}")
+        children.sortedBy { it.name }.forEach { child ->
+            val relative = if (prefix.isEmpty()) child.name else "$prefix/${child.name}"
+            if (!FileSnapshotChainUtil.isSafeRelativePath(relative)) {
+                throw IOException("Unsupported file name for snapshot: ${child.absolutePath}")
+            }
+            val absPath = child.absolutePath
+            val stat = Os.lstat(absPath)
+            val isDirectory = OsConstants.S_ISDIR(stat.st_mode)
+            if (isDirectory && isPrunedDirectory(relative, prunedRelativeDirs)) return@forEach
+            if (isExcludedByGlob(relative, child.name, excludedGlobs)) return@forEach
+            val mode = stat.st_mode and 0xFFF
+            when {
+                OsConstants.S_ISLNK(stat.st_mode) -> {
+                    val target = Os.readlink(absPath) ?: throw IOException("readlink returned null: $absPath")
+                    result += SnapshotEntryParcelable(
+                        path = relative,
+                        type = SnapshotEntryParcelable.TYPE_SYMLINK,
+                        size = stat.st_size,
+                        mtime = stat.st_mtime,
+                        mode = mode,
+                        uid = stat.st_uid,
+                        gid = stat.st_gid,
+                        symlinkTarget = target,
+                        dev = stat.st_dev,
+                        inode = stat.st_ino,
+                    )
+                }
+
+                isDirectory -> {
+                    result += SnapshotEntryParcelable(
+                        path = relative,
+                        type = SnapshotEntryParcelable.TYPE_DIR,
+                        size = stat.st_size,
+                        mtime = stat.st_mtime,
+                        mode = mode,
+                        uid = stat.st_uid,
+                        gid = stat.st_gid,
+                        dev = stat.st_dev,
+                        inode = stat.st_ino,
+                    )
+                    scanDirectoryStrict(
+                        dir = child,
+                        prefix = relative,
+                        result = result,
+                        prunedRelativeDirs = prunedRelativeDirs,
+                        excludedGlobs = excludedGlobs,
+                    )
+                }
+
+                OsConstants.S_ISREG(stat.st_mode) -> {
+                    val sha256 = sha256FileStrict(
+                        file = child,
+                        expectedSize = stat.st_size,
+                        expectedMtime = stat.st_mtime,
+                        expectedDev = stat.st_dev,
+                        expectedInode = stat.st_ino,
+                    )
+                    result += SnapshotEntryParcelable(
+                        path = relative,
+                        type = SnapshotEntryParcelable.TYPE_FILE,
+                        size = stat.st_size,
+                        mtime = stat.st_mtime,
+                        mode = mode,
+                        uid = stat.st_uid,
+                        gid = stat.st_gid,
+                        contentSha256 = sha256,
+                        dev = stat.st_dev,
+                        inode = stat.st_ino,
+                    )
+                }
+
+                else -> throw IOException("Unsupported file type for snapshot: $absPath")
+            }
+        }
+    }
+
+    /**
+     * 流式计算普通文件 SHA-256，并验证读取期间文件身份、大小和 mtime 未变化。
+     * 使用 O_NOFOLLOW 打开，避免扫描与打开之间被替换为符号链接；异常一律向上抛出，
+     * 由整次严格扫描标记失败，绝不生成不完整的内容指纹。
+     */
+    private fun sha256FileStrict(
+        file: File,
+        expectedSize: Long,
+        expectedMtime: Long,
+        expectedDev: Long,
+        expectedInode: Long,
+    ): String {
+        val path = file.absolutePath
+        val fd = Os.open(path, OsConstants.O_RDONLY or OsConstants.O_NOFOLLOW, 0)
+        var input: FileInputStream? = null
+        try {
+            val opened = Os.fstat(fd)
+            if (!OsConstants.S_ISREG(opened.st_mode) ||
+                opened.st_size != expectedSize ||
+                opened.st_mtime != expectedMtime ||
+                opened.st_dev != expectedDev ||
+                opened.st_ino != expectedInode
+            ) {
+                throw IOException("File changed before content scan: $path")
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+            val buffer = ByteArray(64 * 1024)
+            var total = 0L
+            input = FileInputStream(fd)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                if (read == 0) continue
+                digest.update(buffer, 0, read)
+                total += read
+            }
+            val after = Os.fstat(fd)
+            if (total != expectedSize ||
+                after.st_size != expectedSize ||
+                after.st_mtime != expectedMtime ||
+                after.st_dev != expectedDev ||
+                after.st_ino != expectedInode
+            ) {
+                throw IOException("File changed during content scan: $path")
+            }
+            val bytes = digest.digest()
+            val hex = StringBuilder(bytes.size * 2)
+            bytes.forEach { b ->
+                val value = b.toInt() and 0xFF
+                hex.append(HEX_DIGITS[value ushr 4])
+                hex.append(HEX_DIGITS[value and 0x0F])
+            }
+            return hex.toString()
+        } finally {
+            if (input != null) input.close() else Os.close(fd)
+        }
+    }
+
+    /**
+     * 批量恢复元数据。调用方按“文件/软链接 → 目录（深到浅）”分块传入，
+     * 避免先把父目录改成不可遍历权限后无法处理子项。任何一项失败都立即返回 false。
+     */
+    override fun applySnapshotMetadata(entries: Array<SnapshotEntryParcelable>?): Boolean = synchronized(lock) {
+        if (entries == null) return@synchronized false
+        try {
+            entries.forEach { entry ->
+                if (entry.path.isBlank() || !File(entry.path).isAbsolute) {
+                    throw IOException("Invalid metadata path: ${entry.path}")
+                }
+                if (entry.uid >= 0 && entry.gid >= 0) {
+                    Os.lchown(entry.path, entry.uid, entry.gid)
+                }
+                if (entry.type != SnapshotEntryParcelable.TYPE_SYMLINK && entry.mode >= 0) {
+                    Os.chmod(entry.path, entry.mode and 0xFFF)
+                }
+                if (entry.mtime > 0L) {
+                    applyFileMtime(entry.path, entry.mtime, symlink = entry.type == SnapshotEntryParcelable.TYPE_SYMLINK)
+                }
+            }
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun isValidAbsolutePath(path: String): Boolean =
+        path.isNotBlank() && path.startsWith('/') && '\u0000' !in path
+
+    private fun normalizeAbsolutePath(path: String): String? {
+        if (!isValidAbsolutePath(path)) return null
+        val parts = ArrayDeque<String>()
+        path.split('/').forEach { part ->
+            when (part) {
+                "", "." -> Unit
+                ".." -> if (parts.isNotEmpty()) parts.removeLast()
+                else -> parts.addLast(part)
+            }
+        }
+        return "/" + parts.joinToString("/")
+    }
+
+    private fun mkdirsStrictInternal(path: String): Boolean {
+        val normalized = normalizeAbsolutePath(path) ?: return false
+        fun ensureDirectory(target: String): Boolean {
+            if (target == "/") return true
+            try {
+                val stat = Os.lstat(target)
+                return OsConstants.S_ISDIR(stat.st_mode)
+            } catch (e: ErrnoException) {
+                if (e.errno != OsConstants.ENOENT) return false
+            }
+            val parent = File(target).parent ?: return false
+            if (!ensureDirectory(parent)) return false
+            try {
+                Os.mkdir(target, 0x1ED)
+            } catch (e: ErrnoException) {
+                if (e.errno != OsConstants.EEXIST) return false
+            }
+            return runCatching {
+                val stat = Os.lstat(target)
+                OsConstants.S_ISDIR(stat.st_mode)
+            }.getOrDefault(false)
+        }
+        return runCatching { ensureDirectory(normalized) }.getOrDefault(false)
+    }
+
+    override fun mkdirsStrict(path: String): Boolean = synchronized(lock) {
+        mkdirsStrictInternal(path)
+    }
+
+    override fun movePathStrict(src: String, dst: String): Boolean = synchronized(lock) {
+        if (!isValidAbsolutePath(src) || !isValidAbsolutePath(dst)) return@synchronized false
+        val source = File(src).path
+        val target = File(dst).path
+        if (source == "/" || target == "/") return@synchronized false
+        try {
+            Os.lstat(source)
+            val parent = File(target).parent ?: return@synchronized false
+            if (!OsConstants.S_ISDIR(Os.lstat(parent).st_mode)) return@synchronized false
+            val targetExists = try {
+                Os.lstat(target)
+                true
+            } catch (e: ErrnoException) {
+                if (e.errno != OsConstants.ENOENT) return@synchronized false
+                false
+            }
+            if (targetExists) return@synchronized false
+            Os.rename(source, target)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun deletePathStrictInternal(path: String): Boolean {
+        if (!isValidAbsolutePath(path)) return false
+        val file = File(path)
+        if (file.path == "/") return false
+        val stat = try {
+            Os.lstat(file.path)
+        } catch (e: ErrnoException) {
+            return e.errno == OsConstants.ENOENT
+        } catch (_: Throwable) {
+            return false
+        }
+        return try {
+            if (OsConstants.S_ISDIR(stat.st_mode)) {
+                val children = file.listFiles() ?: return false
+                children.forEach { child ->
+                    if (!deletePathStrictInternal(child.absolutePath)) return false
+                }
+            }
+            Os.remove(file.path)
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    override fun deletePathStrict(path: String): Boolean = synchronized(lock) {
+        deletePathStrictInternal(path)
+    }
+
+    private fun shellQuote(value: String): String = "'" + value.replace("'", "'\"'\"'") + "'"
+
+    override fun extractSnapshotStream(
+        input: ParcelFileDescriptor?,
+        dstDir: String,
+        compressionType: String,
+    ): Boolean = synchronized(lock) {
+        if (input == null || !isValidAbsolutePath(dstDir)) return@synchronized false
+        val normalizedDst = normalizeAbsolutePath(dstDir) ?: return@synchronized false
+        if (!mkdirsStrictInternal(normalizedDst)) return@synchronized false
+        val command = when (compressionType) {
+            "TAR" -> "exec tar -xpf - -C ${shellQuote(normalizedDst)}"
+            "ZSTD", "LZ4" -> "set -o pipefail; zstd -d -c | tar -xpf - -C ${shellQuote(normalizedDst)}"
+            else -> return@synchronized false
+        }
+        val path = buildList {
+            add(context.filesDir.absolutePath + "/bin")
+            add("/system/bin")
+            add("/system/xbin")
+            add("/vendor/bin")
+            System.getenv("PATH")?.split(':')?.forEach { if (it.isNotBlank()) add(it) }
+        }.distinct().joinToString(":")
+        val process = try {
+            ProcessBuilder("/system/bin/sh", "-c", command)
+                .redirectErrorStream(true)
+                .apply {
+                    environment()["PATH"] = path
+                    environment()["HOME"] = context.filesDir.absolutePath
+                }
+                .start()
+        } catch (_: Throwable) {
+            runCatching { input.close() }
+            return@synchronized false
+        }
+
+        val output = StringBuilder()
+        val drainer = Thread {
+            runCatching {
+                process.inputStream.bufferedReader().use { reader ->
+                    val buffer = CharArray(4096)
+                    while (true) {
+                        val count = reader.read(buffer)
+                        if (count < 0) break
+                        if (output.length < 8192) output.append(buffer, 0, count)
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            name = "snapshot-extract-drain"
+            start()
+        }
+
+        var copyFailed = false
+        try {
+            ParcelFileDescriptor.AutoCloseInputStream(input).use { source ->
+                process.outputStream.use { sink ->
+                    source.copyTo(sink, 64 * 1024)
+                }
+            }
+        } catch (_: Throwable) {
+            copyFailed = true
+            runCatching { process.outputStream.close() }
+        }
+
+        val exitCode = try {
+            process.waitFor()
+        } catch (_: Throwable) {
+            process.destroyForcibly()
+            -1
+        }
+        runCatching { drainer.join(5000) }
+        exitCode == 0 && !copyFailed
+    }
+
+    private fun applyFileMtime(path: String, epochSeconds: Long, symlink: Boolean) {
+        val command = if (symlink) {
+            listOf("/system/bin/touch", "-h", "-d", "@$epochSeconds", path)
+        } else {
+            listOf("/system/bin/touch", "-d", "@$epochSeconds", path)
+        }
+        val process = ProcessBuilder(command).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().use { it.readText() }
+        val exitCode = process.waitFor()
+        if (exitCode != 0) {
+            throw IOException("Failed to restore mtime for $path (exit=$exitCode): ${output.take(200)}")
+        }
+    }
     override fun getPackageArchiveInfo(path: String): PackageInfo? = synchronized(lock) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             systemContext.packageManager.getPackageArchiveInfo(path, PackageInfoFlags.of(PackageManager.GET_ACTIVITIES.toLong()))?.apply {

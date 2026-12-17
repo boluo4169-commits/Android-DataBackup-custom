@@ -3,7 +3,10 @@ package com.xayah.core.model
 import com.xayah.core.model.util.CLOUD_SPLIT_HINT_MARK
 import com.xayah.core.model.util.CLOUD_SPLIT_SUGGEST_BYTES
 import com.xayah.core.model.util.cloudSplitSuggestion
+import com.xayah.core.model.util.indexOf
+import com.xayah.core.model.util.of
 import com.xayah.core.model.util.shouldSuggestCloudSplit
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -19,6 +22,21 @@ import org.junit.Test
  * 文案里必须带上标记串（服务端靠它判断"本次任务是否已提示过"）。
  */
 class CloudSplitSuggestionTest {
+    @Test
+    fun `cloud split options increase in size and preserve saved names`() {
+        val sizesMiB = listOf(0L, 128L, 256L, 512L, 1024L, 2048L, 4096L)
+        assertEquals(sizesMiB.size, CloudSplitSize.entries.size)
+        sizesMiB.forEachIndexed { index, size ->
+            val option = CloudSplitSize.indexOf(index)
+            assertEquals(size * 1024 * 1024, option.bytes)
+            assertEquals(option, CloudSplitSize.of(option.name))
+        }
+        assertEquals(4, CloudSplitSize.of("SIZE_1G").ordinal)
+        assertEquals(2, CloudSplitSize.of("SIZE_256M").ordinal)
+        assertEquals(CloudSplitSize.DISABLED, CloudSplitSize.indexOf(-1))
+        assertEquals(CloudSplitSize.DISABLED, CloudSplitSize.indexOf(99))
+    }
+
     @Test
     fun `suggests only when split is off and archive exceeds the threshold`() {
         assertTrue(shouldSuggestCloudSplit(CloudSplitSize.DISABLED, CLOUD_SPLIT_SUGGEST_BYTES + 1))

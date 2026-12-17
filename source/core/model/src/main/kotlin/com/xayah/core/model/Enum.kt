@@ -168,6 +168,9 @@ enum class KillAppOption {
  */
 enum class CloudSplitSize {
     DISABLED,
+    SIZE_128M,
+    SIZE_256M,
+    SIZE_512M,
     SIZE_1G,
     SIZE_2G,
     SIZE_4G;
@@ -176,6 +179,9 @@ enum class CloudSplitSize {
     val bytes: Long
         get() = when (this) {
             DISABLED -> 0L
+            SIZE_128M -> 128L * 1024 * 1024
+            SIZE_256M -> 256L * 1024 * 1024
+            SIZE_512M -> 512L * 1024 * 1024
             SIZE_1G -> 1024L * 1024 * 1024
             SIZE_2G -> 2L * 1024 * 1024 * 1024
             SIZE_4G -> 4L * 1024 * 1024 * 1024

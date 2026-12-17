@@ -109,12 +109,8 @@ fun KillAppOption.Companion.indexOf(index: Int): KillAppOption = when (index) {
 fun KillAppOption.Companion.of(name: String?): KillAppOption =
     runCatching { KillAppOption.valueOf(name!!.uppercase()) }.getOrDefault(KillAppOption.OPTION_II)
 
-fun CloudSplitSize.Companion.indexOf(index: Int): CloudSplitSize = when (index) {
-    1 -> CloudSplitSize.SIZE_1G
-    2 -> CloudSplitSize.SIZE_2G
-    3 -> CloudSplitSize.SIZE_4G
-    else -> CloudSplitSize.DISABLED
-}
+fun CloudSplitSize.Companion.indexOf(index: Int): CloudSplitSize =
+    CloudSplitSize.entries.getOrNull(index) ?: CloudSplitSize.DISABLED
 
 /**
  * 「恢复权限」的默认值：**澎湃系统默认关闭**。

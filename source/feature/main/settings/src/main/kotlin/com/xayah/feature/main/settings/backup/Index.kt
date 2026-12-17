@@ -136,7 +136,7 @@ fun PageBackupSettings() {
 
                 val splitSize by context.readCloudSplitSize().collectAsStateWithLifecycle(initialValue = CloudSplitSize.DISABLED)
                 val splitSizeIndex by remember(splitSize) { mutableIntStateOf(splitSize.ordinal) }
-                // 行点击打开选择弹窗（关闭 / 1 GB / 2 GB / 4 GB）
+                // 行点击打开选择弹窗（关闭 / 128 MB / 256 MB / 512 MB / 1 GB / 2 GB / 4 GB）
                 suspend fun pickSplitSize() {
                     val (state, selectedIndex) = dialogState.select(
                         title = context.getString(R.string.cloud_split_size),

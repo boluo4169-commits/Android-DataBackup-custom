@@ -17,7 +17,9 @@ import com.xayah.core.util.model.ShellResult
 import com.xayah.core.util.withLog
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import java.io.File
@@ -43,6 +45,7 @@ class CloudRepository @Inject constructor(
     private suspend fun uploadWithRetry(client: CloudClient, src: String, dstDir: String, onUploading: (Long, Long) -> Unit, out: MutableList<String>) {
         var attempt = 0
         while (true) {
+            currentCoroutineContext().ensureActive()
             attempt++
             try {
                 client.upload(src = src, dst = dstDir, onUploading = onUploading)
@@ -125,7 +128,8 @@ class CloudRepository @Inject constructor(
                 log { "Split $srcBytes bytes into ${parts.size} volumes ($splitBytes bytes each)." }
 
                 var uploaded = 0L
-                parts.forEach { part ->
+                parts.forEachIndexed { index, part ->
+                    currentCoroutineContext().ensureActive()
                     val partName = PathUtil.getFileName(part)
                     val partSize = File(part).length()
                     // 断点续传：远端已有同名且大小一致的分卷直接跳过。上次传到第 47 片断掉，
@@ -135,8 +139,9 @@ class CloudRepository @Inject constructor(
                         uploaded += partSize
                         out.add(log { "Skip uploaded volume: $partName ($partSize bytes)" })
                         onUploading(uploaded, srcBytes)
-                        return@forEach
+                        return@forEachIndexed
                     }
+                    log { "Uploading volume ${index + 1}/${parts.size}: $partName" }
                     uploadWithRetry(
                         client = client,
                         src = part,
@@ -152,6 +157,7 @@ class CloudRepository @Inject constructor(
                 out.add("Upload succeed.")
             }
         }.onFailure {
+            if (it is CancellationException) throw it
             isSuccess = false
             val stringWriter = StringWriter()
             val printWriter = PrintWriter(stringWriter)

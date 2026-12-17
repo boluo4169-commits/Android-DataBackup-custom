@@ -16,6 +16,8 @@ import com.xayah.core.util.filesDir
 import com.xayah.core.util.model.ShellResult
 import com.xayah.core.util.withLog
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import java.io.File
@@ -29,6 +31,33 @@ class CloudRepository @Inject constructor(
     private val rootService: RemoteRootService,
     private val cloudDao: CloudDao,
 ) {
+    companion object {
+        /** 单卷上传最多尝试次数（含首次）。分卷大、链路慢，偶发断连不该让整份归档重来 */
+        private const val UPLOAD_MAX_ATTEMPTS = 3
+
+        /** 重试基础间隔：第 n 次失败后等 n 倍，即 10s / 20s */
+        private const val UPLOAD_RETRY_DELAY_MS = 10_000L
+    }
+
+    /** 上传单个文件，失败重试 [UPLOAD_MAX_ATTEMPTS] 次；取消立即透传 */
+    private suspend fun uploadWithRetry(client: CloudClient, src: String, dstDir: String, onUploading: (Long, Long) -> Unit, out: MutableList<String>) {
+        var attempt = 0
+        while (true) {
+            attempt++
+            try {
+                client.upload(src = src, dst = dstDir, onUploading = onUploading)
+                return
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                if (attempt >= UPLOAD_MAX_ATTEMPTS) throw e
+                val waitMs = UPLOAD_RETRY_DELAY_MS * attempt
+                out.add(log { "Upload failed for ${PathUtil.getFileName(src)} (attempt $attempt/$UPLOAD_MAX_ATTEMPTS): ${e.message}, retry in ${waitMs}ms" })
+                delay(waitMs)
+            }
+        }
+    }
+
     private fun log(msg: () -> String): String = run {
         LogUtil.log { "CloudRepository" to msg() }
         msg()
@@ -97,16 +126,29 @@ class CloudRepository @Inject constructor(
 
                 var uploaded = 0L
                 parts.forEach { part ->
-                    client.upload(
+                    val partName = PathUtil.getFileName(part)
+                    val partSize = File(part).length()
+                    // 断点续传：远端已有同名且大小一致的分卷直接跳过。上次传到第 47 片断掉，
+                    // 重跑只补剩下的 7 片，不再把前面 46 GB 重传一遍（2026-12-12 实测）。
+                    val remoteSize = runCatching { client.size("$dstDir/$partName") }.getOrDefault(-1L)
+                    if (partSize > 0L && remoteSize == partSize) {
+                        uploaded += partSize
+                        out.add(log { "Skip uploaded volume: $partName ($partSize bytes)" })
+                        onUploading(uploaded, srcBytes)
+                        return@forEach
+                    }
+                    uploadWithRetry(
+                        client = client,
                         src = part,
-                        dst = dstDir,
-                        onUploading = { read, _ -> onUploading(uploaded + read, srcBytes) }
+                        dstDir = dstDir,
+                        onUploading = { read, _ -> onUploading(uploaded + read, srcBytes) },
+                        out = out,
                     )
-                    uploaded += File(part).length()
+                    uploaded += partSize
                 }
                 out.add(log { "Upload succeed (${parts.size} volumes)." })
             } else {
-                client.upload(src = src, dst = dstDir, onUploading = onUploading)
+                uploadWithRetry(client = client, src = src, dstDir = dstDir, onUploading = onUploading, out = out)
                 out.add("Upload succeed.")
             }
         }.onFailure {

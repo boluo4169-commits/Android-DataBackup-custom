@@ -7,6 +7,7 @@ GUI 入口（DataBackupFTPServer.py）与 bat 内嵌副本、CI 无头冒烟共�
 Original idea by Coolapk @喵脆角12448, refactored by boluo4169-commits (Coolapk @骏冲冲). MIT.
 """
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -505,32 +506,49 @@ class FtpService:
 
 
 def run_selftest(user, password, port):
-    """本地回环自检：连接 → 登录 → 上传 → 列表 → 删除。成功返回 True。"""
+    """仅在本次成功创建的独立目录内读写，不能覆盖用户文件。"""
     import ftplib
     import io
+    from contextlib import suppress
 
-    name = "__selftest__.txt"
-    ftp = None
+    folder = ".selftest-" + secrets.token_hex(16)
+    pending = folder + "/probe.tmp"
+    final = folder + "/probe.txt"
+    data = b"DataBackup selftest OK"
+    for _ in range(10):
+        ftp = ftplib.FTP()
+        try:
+            ftp.connect("127.0.0.1", port, timeout=5)
+            ftp.login(user, password)
+            break
+        except Exception:
+            ftp.close()
+            time.sleep(0.5)
+    else:
+        return False
+
     try:
-        for _ in range(10):
-            try:
-                ftp = ftplib.FTP()
-                ftp.connect("127.0.0.1", port, timeout=5)
-                ftp.login(user, password)
-                break
-            except Exception:
-                ftp = None
-                time.sleep(0.5)
-        if ftp is None:
-            return False
-        ftp.set_pasv(True)
-        ftp.storbinary("STOR " + name, io.BytesIO(b"DataBackup selftest OK\n"))
-        names = ftp.nlst()
-        ftp.delete(name)
-        ftp.quit()
-        return name in names
+        ftp.mkd(folder)
+        try:
+            ftp.storbinary("STOR " + pending, io.BytesIO(data))
+            ftp.rename(pending, final)
+            listed = ftp.nlst(folder)
+            result = io.BytesIO()
+            ftp.retrbinary("RETR " + final, result.write)
+            ftp.delete(final)
+        except Exception:
+            for path in (pending, final):
+                with suppress(Exception):
+                    ftp.delete(path)
+            raise
+        finally:
+            ftp.rmd(folder)
+        return any(n.split("/")[-1] == "probe.txt" for n in listed) and result.getvalue() == data
     except Exception:
         return False
+    finally:
+        ftp.close()
+
 
 
 # ---------------------------------------------------------------------------
@@ -718,6 +736,40 @@ def _netsh_field(text, key):
     return m.group(1).strip() if m else ""
 
 
+def firewall_rules(port):
+    passive = "%d-%d" % (PASSIVE_MIN, PASSIVE_MIN + PASSIVE_COUNT - 1)
+    # BAT 使用 pythonw，EXE 则指向自身，不能复用其它程序的规则。
+    tag = hashlib.sha256(os.fsencode(sys.executable)).hexdigest()[:12]
+    return [("DataBackup FTP %d %s" % (port, tag), str(port)),
+            ("DataBackup FTP Passive %s %s" % (passive, tag), passive)]
+
+
+def configure_firewall(port):
+    """仅在 Windows GUI 成功启动监听后调用，保留已有规则。"""
+    if os.name != "nt":
+        return []
+    messages = []
+    for name, ports in firewall_rules(port):
+        exists, enabled = firewall_rule_state(name)
+        if exists and enabled:
+            continue
+        hint = "[防火墙] 请检查专用网络入站 TCP " + ports
+        if exists or not is_admin():
+            messages.append(hint + ("（已有规则未确认启用）" if exists else "（无管理员权限）"))
+            continue
+        try:
+            subprocess.run(
+                ["netsh", "advfirewall", "firewall", "add", "rule", "name=" + name,
+                 "dir=in", "action=allow", "protocol=TCP", "localport=" + ports,
+                 "profile=private", "remoteip=localsubnet", "program=" + sys.executable],
+                capture_output=True, timeout=15, check=True,
+            )
+            messages.append("[防火墙] 已新增专用网络本地子网规则 TCP " + ports)
+        except (OSError, subprocess.SubprocessError) as exc:
+            messages.append(hint + "（添加失败：%s）" % exc)
+    return messages
+
+
 def firewall_rule_state(name):
     """查某条入站规则：(是否存在, 是否启用)。查不到返回 (False, None)"""
     text = _run_console(
@@ -822,10 +874,8 @@ def dir_writable(path):
     """备份目录可写测试（写临时文件再删），返回 (是否可写, 说明)"""
     try:
         os.makedirs(path, exist_ok=True)
-        probe = os.path.join(path, "__write_test__")
-        with open(probe, "w", encoding="utf-8") as f:
-            f.write("x")
-        os.remove(probe)
+        with tempfile.NamedTemporaryFile(dir=path) as probe:
+            probe.write(b"x")
         return (True, "可写")
     except Exception as e:
         return (False, str(e))
@@ -900,7 +950,7 @@ def collect_environment(backup_dir, port, service_running=False, password="", ex
         "防火墙(当前配置): %s" % (" ".join(profile_text.split()) if profile_text.strip() else "无输出")
     )
     # 我们自己的两条规则是否真的生效
-    for name in ("DataBackup FTP %d" % port, "DataBackup FTP Passive %d-%d" % (PASSIVE_MIN, PASSIVE_MIN + PASSIVE_COUNT - 1)):
+    for name, _ in firewall_rules(port):
         exists, enabled = firewall_rule_state(name)
         lines.append(
             "防火墙规则[%s]: %s" % (name, "缺失" if not exists else ("已启用" if enabled else "存在但未启用"))
@@ -1002,6 +1052,55 @@ def is_valid_json(path):
         return False
 
 
+def consecutive_parts(names):
+    for index, name in enumerate(names):
+        x, y, z = (ord(c) - ord("a") for c in name[-3:])
+        if (x * 26 + y) * 26 + z != index:
+            return False
+    return True
+
+
+def check_archives(directory, files):
+    """每组分卷对应整档的一份 md5，按分卷名顺序流式校验。"""
+    issues = []
+    archives = {}
+    for name in sorted(files):
+        match = re.fullmatch(r"(.+\.(?:tar|zst))(?:\.part\.([a-z]{3}))?", name)
+        if match:
+            archives.setdefault(match[1], []).append(name)
+    if not archives:
+        issues.append("未找到归档")
+    for name in files:
+        if name.endswith(".md5") and name[:-4] not in archives:
+            issues.append("md5 无对应归档: " + name)
+    for base, names in archives.items():
+        if base in names and len(names) > 1:
+            issues.append("整档与分卷并存: " + base)
+            continue
+        if base not in names and not consecutive_parts(names):
+            issues.append("分卷起始错误或不连续: " + base)
+            continue
+        if base + ".md5" not in files:
+            issues.append("归档缺 md5: " + base)
+            continue
+        try:
+            with open(os.path.join(directory, base + ".md5"), encoding="utf-8") as f:
+                fields = f.read(4096).split()
+            if not fields or not re.fullmatch("[A-Fa-f0-9]{32}", fields[0]):
+                issues.append("md5 格式错误: " + base)
+                continue
+            digest = hashlib.md5()
+            for name in names:
+                with open(os.path.join(directory, name), "rb") as f:
+                    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                        digest.update(chunk)
+            if digest.hexdigest() != fields[0].lower():
+                issues.append("md5 不匹配: " + base)
+        except (OSError, ValueError) as exc:
+            issues.append("无法校验 %s: %s" % (base, exc))
+    return len(archives), issues
+
+
 def collect_integrity(backup_dir):
     """深度完整性检查：config json 合法性 + .md5 与归档配对 + 迁移包清单。
     返回 (文本, 异常列表)"""
@@ -1026,19 +1125,10 @@ def collect_integrity(backup_dir):
                 ver_path = os.path.join(app_path, ver)
                 files = [f for f in os.listdir(ver_path) if os.path.isfile(os.path.join(ver_path, f))]
                 config_ok = os.path.exists(os.path.join(ver_path, "package_restore_config.json"))
-                archives = [f for f in files if f.endswith((".tar", ".tar.zst", ".zst"))]
-                md5s = [f for f in files if f.endswith(".md5")]
-                # md5 配对：每个归档应有同名 .md5；每个 .md5 应有对应归档
-                archive_no_md5 = [f for f in archives if (f + ".md5") not in md5s]
-                md5_no_archive = [f for f in md5s if f[: -len(".md5")] not in archives]
+                count, issues = check_archives(ver_path, files)
                 zero = [f for f in files if os.path.getsize(os.path.join(ver_path, f)) == 0]
-                issues = []
                 if not config_ok:
                     issues.append("config 缺失")
-                if archive_no_md5:
-                    issues.append("归档缺 md5: %s" % ",".join(archive_no_md5))
-                if md5_no_archive:
-                    issues.append("md5 无对应归档: %s" % ",".join(md5_no_archive))
                 if zero:
                     issues.append("0 字节: %s" % ",".join(zero))
                 cfg_path = os.path.join(ver_path, "package_restore_config.json")
@@ -1048,7 +1138,7 @@ def collect_integrity(backup_dir):
                     lines.append("  x %s/%s: %s" % (app, ver, "; ".join(issues)))
                     anomalies.append("%s/%s: %s" % (app, ver, "; ".join(issues)))
                 else:
-                    lines.append("  - %s/%s: %d 归档, md5 配对 OK" % (app, ver, len(archives)))
+                    lines.append("  - %s/%s: %d 归档, md5 校验 OK" % (app, ver, count))
     else:
         lines.append("应用备份（apps/）: 目录不存在（可能从未备份应用）")
 

@@ -144,17 +144,6 @@ exit /b 1
 :ftpdep_ok
 echo pyftpdlib: OK
 
-REM ---------- firewall rules (2121 + passive 60000-60100); diagnose mode skips ----------
-if /i "%~1"=="--diagnose" (
-    echo 诊断模式: 跳过防火墙配置
-) else (
-    netsh advfirewall firewall show rule name="DataBackup FTP 2121" >nul 2>&1
-    if errorlevel 1 netsh advfirewall firewall add rule name="DataBackup FTP 2121" dir=in action=allow protocol=TCP localport=2121
-    netsh advfirewall firewall show rule name="DataBackup FTP Passive 60000-60100" >nul 2>&1
-    if errorlevel 1 netsh advfirewall firewall add rule name="DataBackup FTP Passive 60000-60100" dir=in action=allow protocol=TCP localport=60000-60100
-    echo 防火墙规则: 已就绪
-)
-
 REM ---------- extract the embedded python sources (ftp_core.py + ftp_server.py) ----------
 set "WKDIR=%TEMP%\DataBackupFTP_server"
 if not exist "%WKDIR%" mkdir "%WKDIR%"
@@ -181,6 +170,7 @@ if /i "%~1"=="--diagnose" (
     echo 正在生成诊断包...
     %PYEXE% -X utf8 -u "%WKDIR%\ftp_server.py" %*
     echo.
+    if errorlevel 1 exit /b 1
     echo 诊断包已生成, 可以关闭本窗口
     exit /b
 )

@@ -4,9 +4,40 @@ import com.xayah.core.common.util.toSpaceString
 import com.xayah.core.common.util.trim
 import com.xayah.core.util.SymbolUtil
 import com.xayah.core.util.model.ShellResult
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import java.util.UUID
 
 object Tar {
     private suspend fun execute(vararg args: String): ShellResult = BaseUtil.execute("tar", *args)
+
+    /** Publish by rename so failed compression and legacy hard links cannot damage old archives. */
+    private suspend fun writeArchive(
+        dst: String,
+        extra: String = "",
+        allowReadableWarnings: Boolean = false,
+        write: suspend (String) -> ShellResult,
+    ): ShellResult {
+        val temporary = "$dst.tmp-${UUID.randomUUID()}"
+        try {
+            val result = write(temporary)
+            if (!result.isSuccess) {
+                val readableWarning = allowReadableWarnings && result.code in 1..2 && test(temporary, extra).isSuccess
+                if (!readableWarning) return result
+            }
+            val publish = BaseUtil.execute(
+                "test", "-s", SymbolUtil.shellQuote(temporary), "&&",
+                // A new archive must never inherit an old skip decision or checksum.
+                "rm", "-f", SymbolUtil.shellQuote("$dst.manifest"), SymbolUtil.shellQuote("$dst.md5"), "&&",
+                "mv", "-f", SymbolUtil.shellQuote(temporary), SymbolUtil.shellQuote(dst),
+            )
+            return ShellResult(code = publish.code, input = result.input, out = result.out + publish.out)
+        } finally {
+            withContext(NonCancellable) {
+                BaseUtil.execute("rm", "-f", SymbolUtil.shellQuote(temporary), log = false)
+            }
+        }
+    }
 
     /** 列出归档内的路径清单（只读，不解压）。用于恢复前报告哪些文件会被跳过。 */
     suspend fun list(src: String): ShellResult = execute("-tf", SymbolUtil.shellQuote(src))
@@ -31,40 +62,14 @@ object Tar {
     }
 
     suspend fun compressInCur(cur: String, src: String, dst: String, extra: String): ShellResult {
-        // Move to $cur path.
-        BaseUtil.execute("cd", SymbolUtil.shellQuote(cur))
-
-        // Compress
-        // Note: src 保持裸传（不 shellQuote）——它可能是通配符（如 ./*.apk），需要 shell 展开；
-        // 通配符本身不构成注入面（由调用方硬编码），且引号会阻止展开导致 tar 找不到文件。
-        val result = if (extra.isEmpty()) {
-            // tar --totals -cpf - $src > "$dst"
-            execute(
-                "--totals",
-                "-cpf",
-                "-",
-                src,
-                ">",
-                SymbolUtil.shellQuote(dst),
-            )
-        } else {
-            // tar --totals -cpf - $src | $extra > "$dst"
-            execute(
-                "--totals",
-                "-cpf",
-                "-",
-                src,
-                "|",
-                extra,
-                ">",
-                SymbolUtil.shellQuote(dst),
+        return writeArchive(dst) { output ->
+            // src is an internal glob (./*.apk); expand it after changing directory in this command.
+            BaseUtil.execute(
+                "( cd", SymbolUtil.shellQuote(cur), "&& tar --totals -cpf -", src,
+                if (extra.isEmpty()) "" else "| $extra",
+                ">", SymbolUtil.shellQuote(output), ")",
             )
         }
-
-        // Move back
-        BaseUtil.execute("cd", "/")
-
-        return result
     }
 
     /**
@@ -75,43 +80,19 @@ object Tar {
      * 与 `MediumBackupUtil` 打包出来的完全同构，现有恢复链路不用改。
      * 只打冲突文件而不是整个相册目录，是为了避免几十 GB 的无谓 IO。
      */
-    suspend fun compressFromList(srcDir: String, listFile: String, dst: String, extra: String): ShellResult {
-        BaseUtil.execute("cd", SymbolUtil.shellQuote(srcDir))
-        return try {
-            if (extra.isEmpty()) {
-                // tar --totals -cpf - -T "$listFile" > "$dst"
-                execute(
-                    "--totals",
-                    "-cpf",
-                    "-",
-                    "-T",
-                    SymbolUtil.shellQuote(listFile),
-                    ">",
-                    SymbolUtil.shellQuote(dst),
-                )
-            } else {
-                // tar --totals -cpf - -T "$listFile" | $extra > "$dst"
-                execute(
-                    "--totals",
-                    "-cpf",
-                    "-",
-                    "-T",
-                    SymbolUtil.shellQuote(listFile),
-                    "|",
-                    extra,
-                    ">",
-                    SymbolUtil.shellQuote(dst),
-                )
-            }
-        } finally {
-            // `cd` 改的是进程级 root shell 的 cwd；异常时也必须复位，
-            // 否则后续所有命令都会在错误目录执行。
-            BaseUtil.execute("cd", "/")
+    suspend fun compressFromList(srcDir: String, listFile: String, dst: String, extra: String): ShellResult =
+        writeArchive(dst) { output ->
+            BaseUtil.execute(
+                "tar", "--totals", "-cpf", "-",
+                "-C", SymbolUtil.shellQuote(srcDir),
+                "-T", SymbolUtil.shellQuote(listFile),
+                if (extra.isEmpty()) "" else "| $extra",
+                ">", SymbolUtil.shellQuote(output),
+            )
         }
-    }
 
     suspend fun compress(exclusionList: List<String>, h: String, srcDir: String, src: String, dst: String, extra: String): ShellResult =
-        run {
+        writeArchive(dst, extra, allowReadableWarnings = true) { output ->
             val exclusion = exclusionList.trim().map { "--exclude=${SymbolUtil.shellQuote(it)}" }.toSpaceString()
             if (extra.isEmpty()) {
                 // tar --totals "$exclusion" $h -cpf - -C "$srcDir" -- "$src" > "$dst"
@@ -126,7 +107,7 @@ object Tar {
                     "--",
                     SymbolUtil.shellQuote(src),
                     ">",
-                    SymbolUtil.shellQuote(dst),
+                    SymbolUtil.shellQuote(output),
                 )
             } else {
                 // tar --totals "$exclusion" $h -cpf - -C "$srcDir" -- "$src" | $extra > "$dst"
@@ -143,7 +124,7 @@ object Tar {
                     "|",
                     extra,
                     ">",
-                    SymbolUtil.shellQuote(dst),
+                    SymbolUtil.shellQuote(output),
                 )
             }
         }

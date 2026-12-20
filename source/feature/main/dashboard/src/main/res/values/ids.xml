@@ -97,7 +97,7 @@
     <item name="one_click_restore_confirm_desc" type="string" />
     <item name="one_click_restore_gap" type="string" />
     <item name="one_click_restore_gap_desc" type="string" />
-    <item name="one_click_error" type="string" />
+    <string name="one_click_error">One-click operation failed (%1$s)</string>
     <item name="local" type="string" />
     <item name="apps" type="string" />
     <item name="files" type="string" />

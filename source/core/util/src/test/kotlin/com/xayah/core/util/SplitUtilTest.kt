@@ -3,6 +3,7 @@ package com.xayah.core.util
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertNotEquals
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -25,6 +26,20 @@ class SplitUtilTest {
     private val archive = "user_0.tar.zst"
 
     @Test
+    fun `resume requires same bytes and volume name`() {
+        val part = folder.newFile("$archive.part.aaa")
+        part.writeText("AAAA")
+        val key = SplitUtil.resumeName(part)
+        part.writeText("BBBB")
+        assertNotEquals(key, SplitUtil.resumeName(part))
+        part.writeText("AAAA")
+        assertEquals(key, SplitUtil.resumeName(part))
+        val next = folder.newFile("$archive.part.aab").apply { writeText("AAAA") }
+        assertNotEquals(key, SplitUtil.resumeName(next))
+        assertFalse(SplitUtil.isPartOf(key, archive))
+    }
+
+    @Test
     fun `isPartOf only matches its own volumes`() {
         assertTrue(SplitUtil.isPartOf("$archive.part.aaa", archive))
         assertTrue(SplitUtil.isPartOf("$archive.part.zzz", archive))
@@ -33,6 +48,10 @@ class SplitUtilTest {
         assertFalse(SplitUtil.isPartOf("$archive.md5", archive))
         assertFalse(SplitUtil.isPartOf("other.tar.zst.part.aaa", archive))
         assertFalse(SplitUtil.isPartOf("$archive.part", archive))
+        assertFalse(SplitUtil.isPartOf("$archive.part.aaa.md5", archive))
+        assertFalse(SplitUtil.isPartOf("$archive.part.aaa.tmp", archive))
+        assertFalse(SplitUtil.isPartOf("$archive.part.", archive))
+        assertFalse(SplitUtil.isPartOf("$archive.part.AAA", archive))
     }
 
     @Test

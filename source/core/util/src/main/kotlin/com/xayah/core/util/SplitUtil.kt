@@ -3,6 +3,7 @@ package com.xayah.core.util
 import com.xayah.core.util.command.BaseUtil
 import com.xayah.core.util.model.ShellResult
 import java.io.File
+import java.security.MessageDigest
 
 /**
  * 云端分卷：归档超过阈值时切成多卷上传（绕开网盘/云盘的单文件大小限制），恢复时按序合并。
@@ -17,18 +18,43 @@ object SplitUtil {
     const val PART_INFIX = ".part."
     private const val SUFFIX_LEN = 3
 
+    /** A completed volume can only be resumed for the same archive name, position and bytes. */
+    fun resumeName(part: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        digest.update(part.name.toByteArray())
+        digest.update(0.toByte())
+        part.inputStream().use { input ->
+            val buffer = ByteArray(128 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read == -1) break
+                digest.update(buffer, 0, read)
+            }
+        }
+        return ".resume-" + digest.digest().joinToString("") { "%02x".format(it) }
+    }
+
     fun isPartOf(fileName: String, archiveName: String) =
-        fileName.startsWith("$archiveName$PART_INFIX")
+        fileName.startsWith("$archiveName$PART_INFIX") &&
+            fileName.removePrefix("$archiveName$PART_INFIX").let { suffix ->
+                suffix.length == SUFFIX_LEN && suffix.all { it in 'a'..'z' }
+            }
 
     /** 按 [bytes] 字节/卷切分 [src]，分卷落在同目录（名前缀 `<src>.part.`） */
-    suspend fun split(src: String, bytes: Long): ShellResult = BaseUtil.execute(
-        "split",
-        "-b", bytes.toString(),
-        "-a", SUFFIX_LEN.toString(),
-        src,
-        "$src$PART_INFIX",
-        log = false,
-    )
+    suspend fun split(src: String, bytes: Long): ShellResult {
+        // A previous interrupted split can leave trailing volumes when the next archive is shorter.
+        listParts(src).forEach { path ->
+            check(File(path).delete()) { "Failed to remove stale volume: $path" }
+        }
+        return BaseUtil.execute(
+            "split",
+            "-b", bytes.toString(),
+            "-a", SUFFIX_LEN.toString(),
+            SymbolUtil.shellQuote(src),
+            SymbolUtil.shellQuote("$src$PART_INFIX"),
+            log = false,
+        )
+    }
 
     /** 列出该归档在本地同目录下的分卷，按名字排序（== 按字节顺序） */
     fun listParts(archivePath: String): List<String> {

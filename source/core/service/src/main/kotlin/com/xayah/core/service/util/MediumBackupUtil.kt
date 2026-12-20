@@ -164,21 +164,14 @@ class MediumBackupUtil @Inject constructor(
                 dst = dst,
                 extra = ct.getCompressPara(level, threads)
             ).also { result ->
-                // tar 的非 0 退出码有两类，归档本身都可能已完整写出，故不在此处判失败，
-                // 统一交给紧随其后的 testArchive 裁定（能被 tar -tf 完整列出即算成功）：
-                //  1 = 读取期间源有变动（措辞有多种：file changed / file removed before we read it /
-                //      file shrank 等），不逐条枚举警告文案（枚举必漏，实测抖音 btm_scope_config 翻车）；
-                //  2 = 个别条目无法读取（实测 DCIM/.tmfs 这类隐藏目录连 root 都 Permission denied）。
-                // 归档真损坏（如磁盘写满）时 testArchive 会失败、最终仍判失败，所以不存在放行坏归档的风险。
-                if (result.isSuccess.not()) {
-                    log { "tar exited with code ${result.code}; archive kept, verdict by testArchive." }
-                }
+                // Tar publishes readable warning archives and preserves the old file on failure.
+                isSuccess = result.isSuccess
                 if (StorageLimit.isTooLargeError(result.code, result.out)) {
                     out.add(log { context.getString(R.string.fat32_archive_aborted) })
                 }
                 out.addAll(result.out)
             }
-            commonBackupUtil.testArchive(src = dst, ct = ct).also { result ->
+            if (isSuccess) commonBackupUtil.testArchive(src = dst, ct = ct).also { result ->
                 isSuccess = isSuccess && result.isSuccess
                 out.addAll(result.out)
                 if (result.isSuccess) {
@@ -235,16 +228,10 @@ class MediumBackupUtil @Inject constructor(
             }
         }
 
-        val uploadResult = cloudRepository.upload(client = client, src = src, dstDir = dstDir, onUploading = { read, total -> progress = read.toFloat() / total }).apply {
+        cloudRepository.upload(client = client, src = src, dstDir = dstDir, onUploading = { read, total -> progress = read.toFloat() / total }).apply {
             flag = false
             t.updateInfo(state = if (isSuccess) OperationState.DONE else OperationState.ERROR, log = t.getLog() + "\n${outString}", content = "100%")
         }
 
-        // md5 sidecar 跟随归档上传：云端恢复的完整性校验依赖它。仅在归档上传成功后补传，失败只记日志
-        if (uploadResult.isSuccess) runCatching {
-            if (java.io.File("$src.md5").exists()) cloudRepository.upload(client = client, src = "$src.md5", dstDir = dstDir)
-        }.onFailure {
-            log { "Failed to upload md5 sidecar for $src: ${it.message}." }
-        }
     }
 }

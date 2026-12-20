@@ -3,12 +3,50 @@ package com.xayah.core.service.util
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
+import org.junit.Assume.assumeTrue
+import org.junit.Assert.assertNotEquals
+import org.junit.Rule
+import org.junit.rules.TemporaryFolder
+import java.nio.file.Files
+import java.nio.file.Paths
 
 /**
  * 增量清单（manifest）序列化/解析/比对的纯逻辑单测。
  * 正确性命门：解析失败必须返回 null（调用方按「已变化」走全量），绝不能半解析出假相等。
  */
 class IncrementalBackupUtilTest {
+
+    @get:Rule
+    val folder = TemporaryFolder()
+
+    private fun sourceHash(): String {
+        assumeTrue(System.getProperty("os.name").contains("Linux"))
+        val command = IncrementalBackupUtil.sourceHashCommand(folder.root.path, emptyList(), false).joinToString(" ")
+        val process = ProcessBuilder("bash", "-o", "pipefail", "-c", command).redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().readLines()
+        assertEquals(output.joinToString("\n"), 0, process.waitFor())
+        return IncrementalBackupUtil.extractHash(output)!!
+    }
+
+    @Test
+    fun `source manifest includes symlink target and empty directories`() {
+        folder.newFile("file").writeText("unchanged")
+        val link = folder.root.toPath().resolve("link")
+        Files.createSymbolicLink(link, Paths.get("before"))
+        val before = sourceHash()
+        Files.delete(link)
+        Files.createSymbolicLink(link, Paths.get("after"))
+        val afterLink = sourceHash()
+        assertNotEquals(before, afterLink)
+        folder.newFolder("empty")
+        assertNotEquals(afterLink, sourceHash())
+    }
+
+    @Test
+    fun `old manifests force one full backup`() {
+        val old = IncrementalBackupUtil.serialize("a".repeat(64), params).replace("v=2", "v=1")
+        assertNull(IncrementalBackupUtil.parse(old))
+    }
 
     private val params = IncrementalBackupUtil.ArchiveParams(
         compressionType = "TAR_ZSTD",

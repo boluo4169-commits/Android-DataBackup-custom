@@ -112,17 +112,6 @@ exit /b 1
 :ftpdep_ok
 echo pyftpdlib: OK
 
-REM ---------- firewall rules (2121 + passive 60000-60100); diagnose mode skips ----------
-if /i "%~1"=="--diagnose" (
-    echo 诊断模式: 跳过防火墙配置
-) else (
-    netsh advfirewall firewall show rule name="DataBackup FTP 2121" >nul 2>&1
-    if errorlevel 1 netsh advfirewall firewall add rule name="DataBackup FTP 2121" dir=in action=allow protocol=TCP localport=2121
-    netsh advfirewall firewall show rule name="DataBackup FTP Passive 60000-60100" >nul 2>&1
-    if errorlevel 1 netsh advfirewall firewall add rule name="DataBackup FTP Passive 60000-60100" dir=in action=allow protocol=TCP localport=60000-60100
-    echo 防火墙规则: 已就绪
-)
-
 REM ---------- extract the embedded python sources (ftp_core.py + ftp_server.py) ----------
 set "WKDIR=%TEMP%\DataBackupFTP_server"
 if not exist "%WKDIR%" mkdir "%WKDIR%"
@@ -149,6 +138,7 @@ if /i "%~1"=="--diagnose" (
     echo 正在生成诊断包...
     %PYEXE% -X utf8 -u "%WKDIR%\ftp_server.py" %*
     echo.
+    if errorlevel 1 exit /b 1
     echo 诊断包已生成, 可以关闭本窗口
     exit /b
 )
@@ -191,6 +181,7 @@ GUI 入口（DataBackupFTPServer.py）与 bat 内嵌副本、CI 无头冒烟共�
 Original idea by Coolapk @喵脆角12448, refactored by boluo4169-commits (Coolapk @骏冲冲). MIT.
 """
 import datetime
+import hashlib
 import json
 import logging
 import os
@@ -689,32 +680,49 @@ class FtpService:
 
 
 def run_selftest(user, password, port):
-    """本地回环自检：连接 → 登录 → 上传 → 列表 → 删除。成功返回 True。"""
+    """仅在本次成功创建的独立目录内读写，不能覆盖用户文件。"""
     import ftplib
     import io
+    from contextlib import suppress
 
-    name = "__selftest__.txt"
-    ftp = None
+    folder = ".selftest-" + secrets.token_hex(16)
+    pending = folder + "/probe.tmp"
+    final = folder + "/probe.txt"
+    data = b"DataBackup selftest OK"
+    for _ in range(10):
+        ftp = ftplib.FTP()
+        try:
+            ftp.connect("127.0.0.1", port, timeout=5)
+            ftp.login(user, password)
+            break
+        except Exception:
+            ftp.close()
+            time.sleep(0.5)
+    else:
+        return False
+
     try:
-        for _ in range(10):
-            try:
-                ftp = ftplib.FTP()
-                ftp.connect("127.0.0.1", port, timeout=5)
-                ftp.login(user, password)
-                break
-            except Exception:
-                ftp = None
-                time.sleep(0.5)
-        if ftp is None:
-            return False
-        ftp.set_pasv(True)
-        ftp.storbinary("STOR " + name, io.BytesIO(b"DataBackup selftest OK\n"))
-        names = ftp.nlst()
-        ftp.delete(name)
-        ftp.quit()
-        return name in names
+        ftp.mkd(folder)
+        try:
+            ftp.storbinary("STOR " + pending, io.BytesIO(data))
+            ftp.rename(pending, final)
+            listed = ftp.nlst(folder)
+            result = io.BytesIO()
+            ftp.retrbinary("RETR " + final, result.write)
+            ftp.delete(final)
+        except Exception:
+            for path in (pending, final):
+                with suppress(Exception):
+                    ftp.delete(path)
+            raise
+        finally:
+            ftp.rmd(folder)
+        return any(n.split("/")[-1] == "probe.txt" for n in listed) and result.getvalue() == data
     except Exception:
         return False
+    finally:
+        ftp.close()
+
 
 
 # ---------------------------------------------------------------------------
@@ -902,6 +910,40 @@ def _netsh_field(text, key):
     return m.group(1).strip() if m else ""
 
 
+def firewall_rules(port):
+    passive = "%d-%d" % (PASSIVE_MIN, PASSIVE_MIN + PASSIVE_COUNT - 1)
+    # BAT 使用 pythonw，EXE 则指向自身，不能复用其它程序的规则。
+    tag = hashlib.sha256(os.fsencode(sys.executable)).hexdigest()[:12]
+    return [("DataBackup FTP %d %s" % (port, tag), str(port)),
+            ("DataBackup FTP Passive %s %s" % (passive, tag), passive)]
+
+
+def configure_firewall(port):
+    """仅在 Windows GUI 成功启动监听后调用，保留已有规则。"""
+    if os.name != "nt":
+        return []
+    messages = []
+    for name, ports in firewall_rules(port):
+        exists, enabled = firewall_rule_state(name)
+        if exists and enabled:
+            continue
+        hint = "[防火墙] 请检查专用网络入站 TCP " + ports
+        if exists or not is_admin():
+            messages.append(hint + ("（已有规则未确认启用）" if exists else "（无管理员权限）"))
+            continue
+        try:
+            subprocess.run(
+                ["netsh", "advfirewall", "firewall", "add", "rule", "name=" + name,
+                 "dir=in", "action=allow", "protocol=TCP", "localport=" + ports,
+                 "profile=private", "remoteip=localsubnet", "program=" + sys.executable],
+                capture_output=True, timeout=15, check=True,
+            )
+            messages.append("[防火墙] 已新增专用网络本地子网规则 TCP " + ports)
+        except (OSError, subprocess.SubprocessError) as exc:
+            messages.append(hint + "（添加失败：%s）" % exc)
+    return messages
+
+
 def firewall_rule_state(name):
     """查某条入站规则：(是否存在, 是否启用)。查不到返回 (False, None)"""
     text = _run_console(
@@ -1006,10 +1048,8 @@ def dir_writable(path):
     """备份目录可写测试（写临时文件再删），返回 (是否可写, 说明)"""
     try:
         os.makedirs(path, exist_ok=True)
-        probe = os.path.join(path, "__write_test__")
-        with open(probe, "w", encoding="utf-8") as f:
-            f.write("x")
-        os.remove(probe)
+        with tempfile.NamedTemporaryFile(dir=path) as probe:
+            probe.write(b"x")
         return (True, "可写")
     except Exception as e:
         return (False, str(e))
@@ -1084,7 +1124,7 @@ def collect_environment(backup_dir, port, service_running=False, password="", ex
         "防火墙(当前配置): %s" % (" ".join(profile_text.split()) if profile_text.strip() else "无输出")
     )
     # 我们自己的两条规则是否真的生效
-    for name in ("DataBackup FTP %d" % port, "DataBackup FTP Passive %d-%d" % (PASSIVE_MIN, PASSIVE_MIN + PASSIVE_COUNT - 1)):
+    for name, _ in firewall_rules(port):
         exists, enabled = firewall_rule_state(name)
         lines.append(
             "防火墙规则[%s]: %s" % (name, "缺失" if not exists else ("已启用" if enabled else "存在但未启用"))
@@ -1186,6 +1226,55 @@ def is_valid_json(path):
         return False
 
 
+def consecutive_parts(names):
+    for index, name in enumerate(names):
+        x, y, z = (ord(c) - ord("a") for c in name[-3:])
+        if (x * 26 + y) * 26 + z != index:
+            return False
+    return True
+
+
+def check_archives(directory, files):
+    """每组分卷对应整档的一份 md5，按分卷名顺序流式校验。"""
+    issues = []
+    archives = {}
+    for name in sorted(files):
+        match = re.fullmatch(r"(.+\.(?:tar|zst))(?:\.part\.([a-z]{3}))?", name)
+        if match:
+            archives.setdefault(match[1], []).append(name)
+    if not archives:
+        issues.append("未找到归档")
+    for name in files:
+        if name.endswith(".md5") and name[:-4] not in archives:
+            issues.append("md5 无对应归档: " + name)
+    for base, names in archives.items():
+        if base in names and len(names) > 1:
+            issues.append("整档与分卷并存: " + base)
+            continue
+        if base not in names and not consecutive_parts(names):
+            issues.append("分卷起始错误或不连续: " + base)
+            continue
+        if base + ".md5" not in files:
+            issues.append("归档缺 md5: " + base)
+            continue
+        try:
+            with open(os.path.join(directory, base + ".md5"), encoding="utf-8") as f:
+                fields = f.read(4096).split()
+            if not fields or not re.fullmatch("[A-Fa-f0-9]{32}", fields[0]):
+                issues.append("md5 格式错误: " + base)
+                continue
+            digest = hashlib.md5()
+            for name in names:
+                with open(os.path.join(directory, name), "rb") as f:
+                    for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                        digest.update(chunk)
+            if digest.hexdigest() != fields[0].lower():
+                issues.append("md5 不匹配: " + base)
+        except (OSError, ValueError) as exc:
+            issues.append("无法校验 %s: %s" % (base, exc))
+    return len(archives), issues
+
+
 def collect_integrity(backup_dir):
     """深度完整性检查：config json 合法性 + .md5 与归档配对 + 迁移包清单。
     返回 (文本, 异常列表)"""
@@ -1210,19 +1299,10 @@ def collect_integrity(backup_dir):
                 ver_path = os.path.join(app_path, ver)
                 files = [f for f in os.listdir(ver_path) if os.path.isfile(os.path.join(ver_path, f))]
                 config_ok = os.path.exists(os.path.join(ver_path, "package_restore_config.json"))
-                archives = [f for f in files if f.endswith((".tar", ".tar.zst", ".zst"))]
-                md5s = [f for f in files if f.endswith(".md5")]
-                # md5 配对：每个归档应有同名 .md5；每个 .md5 应有对应归档
-                archive_no_md5 = [f for f in archives if (f + ".md5") not in md5s]
-                md5_no_archive = [f for f in md5s if f[: -len(".md5")] not in archives]
+                count, issues = check_archives(ver_path, files)
                 zero = [f for f in files if os.path.getsize(os.path.join(ver_path, f)) == 0]
-                issues = []
                 if not config_ok:
                     issues.append("config 缺失")
-                if archive_no_md5:
-                    issues.append("归档缺 md5: %s" % ",".join(archive_no_md5))
-                if md5_no_archive:
-                    issues.append("md5 无对应归档: %s" % ",".join(md5_no_archive))
                 if zero:
                     issues.append("0 字节: %s" % ",".join(zero))
                 cfg_path = os.path.join(ver_path, "package_restore_config.json")
@@ -1232,7 +1312,7 @@ def collect_integrity(backup_dir):
                     lines.append("  x %s/%s: %s" % (app, ver, "; ".join(issues)))
                     anomalies.append("%s/%s: %s" % (app, ver, "; ".join(issues)))
                 else:
-                    lines.append("  - %s/%s: %d 归档, md5 配对 OK" % (app, ver, len(archives)))
+                    lines.append("  - %s/%s: %d 归档, md5 校验 OK" % (app, ver, count))
     else:
         lines.append("应用备份（apps/）: 目录不存在（可能从未备份应用）")
 
@@ -1373,6 +1453,7 @@ Usage:
     DataBackupFTPServer.exe --diagnose [--backup-dir=<路径>]   无界面生成诊断包
     DataBackupFTPServer.exe --exit-after-selftest <user> <pass> <dir>  无界面自检（CI 冒烟）
 """
+import argparse
 import datetime
 import os
 import queue
@@ -1471,6 +1552,16 @@ def headless_selftest(user, password, backup_dir, port):
 # ---------------------------------------------------------------------------
 # 图形界面
 # ---------------------------------------------------------------------------
+
+def service_status(running, passed, connections):
+    if not running:
+        return "未启动", "err"
+    if passed is None:
+        return "自检中 · 当前连接 %d" % connections, "muted"
+    if passed:
+        return "服务运行中 · 当前连接 %d" % connections, "ok"
+    return "自检失败（仍在监听） · 当前连接 %d" % connections, "err"
+
 
 def main_gui(preset_user="", preset_password="", preset_dir=""):
     import tkinter as tk
@@ -1827,7 +1918,18 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
         except ValueError:
             return ftp_core.DEFAULT_PORT
 
+    session = None
+    passed = None
+    connections = 0
+
+    def refresh_status():
+        text, color = service_status(service.is_running, passed, connections)
+        status_var.set("● " + text)
+        status_label.configure(foreground=PALETTES[theme_name][color])
+
     def set_running(running):
+        refresh_status()
+
         def set_enabled(holders, enabled):
             """递归启用/禁用表单控件（holder 里还套了一层 Frame，只改直接子节点会漏）"""
             state = tk.NORMAL if enabled else tk.DISABLED
@@ -1842,14 +1944,10 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
                         pass
 
         if running:
-            status_var.set("● 服务运行中")
-            status_label.configure(foreground=PALETTES[theme_name]["ok"])
             start_button.configure(state=tk.DISABLED)
             stop_button.configure(state=tk.NORMAL)
             set_enabled((user_holder, pass_holder, port_holder, dir_holder), False)
         else:
-            status_var.set("● 未启动")
-            status_label.configure(foreground=PALETTES[theme_name]["err"])
             start_button.configure(state=tk.NORMAL)
             stop_button.configure(state=tk.DISABLED)
             set_enabled((user_holder, pass_holder, port_holder, dir_holder), True)
@@ -1865,6 +1963,7 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
         dir_box.configure(values=tuple(history[:10]))
 
     def start_service():
+        nonlocal session, passed, connections
         user = user_var.get().strip()
         password = pass_var.get()
         path = dir_var.get().strip()
@@ -1884,18 +1983,23 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
         remember_dir(path)
         ftp_core.save_config(user, password, port, path, list(dir_box.cget("values")), theme_name)
         refresh_card()
+        token = object()
+        session, passed, connections = token, None, 0
         set_running(True)
 
         # 启动后自动回环自检（避免「看起来启动了但连不上」）
         def selftest():
-            passed = ftp_core.run_selftest(user, password, port)
-            log_queue.put("[自检] %s" % ("通过（写入/列出/删除均正常）" if passed else "失败，请检查防火墙或杀毒软件"))
-            if not passed:
-                log_queue.put("[自检] 手机端若连不上：确认同一局域网、放行 python/本程序 的入站规则")
+            result = ftp_core.run_selftest(user, password, port)
+            log_queue.put(("SELFTEST", token, result))
+            if result and session is token:
+                for message in ftp_core.configure_firewall(port):
+                    log_queue.put(("FIREWALL", token, message))
 
         threading.Thread(target=selftest, daemon=True).start()
 
     def stop_service():
+        nonlocal session
+        session = None
         service.stop()
         set_running(False)
 
@@ -1904,6 +2008,7 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
 
     # ---------- 日志泵：服务线程 → 界面线程 ----------
     def pump_log_queue():
+        nonlocal passed, connections
         drained = 0
         while drained < 200:
             try:
@@ -1912,10 +2017,19 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
                 break
             drained += 1
             if isinstance(item, tuple) and item[0] == "CONN":
-                count = item[1]
-                status_var.set(
-                    "● 服务运行中 · 当前连接 %d" % count if service.is_running else "● 未启动"
-                )
+                connections = item[1]
+                refresh_status()
+                continue
+            if isinstance(item, tuple):
+                kind, token, value = item
+                if token is not session or not service.is_running:
+                    continue
+                if kind == "SELFTEST":
+                    passed = value
+                    refresh_status()
+                    log("[自检] " + ("本机读写、重命名、删除通过" if passed else "失败，请检查目录权限及服务日志"))
+                else:
+                    log(value)
                 continue
             log(item)
         root.after(150, pump_log_queue)
@@ -1925,7 +2039,7 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
             "退出", "FTP 服务正在运行，退出将停止服务。确定退出吗？"
         ):
             return
-        service.stop()
+        stop_service()
         if not service.is_running:
             # 退出前保存当前界面上的配置（含目录历史）
             try:
@@ -1981,24 +2095,22 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
 def main():
     attach_parent_console()
 
-    raw = sys.argv[1:]
-    flags = [a for a in raw if a.startswith("--")]
-    positional = [a for a in raw if not a.startswith("--")]
-    while len(positional) < 3:
-        positional.append("")
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--diagnose", action="store_true")
+    parser.add_argument("--backup-dir", default="")
+    parser.add_argument("--exit-after-selftest", action="store_true")
+    parser.add_argument("values", nargs="*")
+    args = parser.parse_args()
+    user, password, backup_dir = (args.values + [""] * 3)[:3]
+    user = user.strip()
+    backup_dir = (args.backup_dir or backup_dir).strip()
 
-    user = positional[0].strip()
-    password = positional[1]
-    backup_dir = positional[2].strip()
+    if args.diagnose:
+        if not args.backup_dir and len(args.values) == 1:
+            backup_dir = user
+        sys.exit(headless_diagnose(backup_dir, ftp_core.DEFAULT_PORT))
 
-    if "--diagnose" in flags:
-        diag_dir = ""
-        for a in raw:
-            if a.startswith("--backup-dir="):
-                diag_dir = a.split("=", 1)[1].strip()
-        sys.exit(headless_diagnose(diag_dir or backup_dir, ftp_core.DEFAULT_PORT))
-
-    if "--exit-after-selftest" in flags:
+    if args.exit_after_selftest:
         if not user:
             user = ftp_core.DEFAULT_USER
         if not password:

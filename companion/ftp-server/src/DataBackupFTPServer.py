@@ -12,6 +12,7 @@ Usage:
     DataBackupFTPServer.exe --diagnose [--backup-dir=<路径>]   无界面生成诊断包
     DataBackupFTPServer.exe --exit-after-selftest <user> <pass> <dir>  无界面自检（CI 冒烟）
 """
+import argparse
 import datetime
 import os
 import queue
@@ -110,6 +111,16 @@ def headless_selftest(user, password, backup_dir, port):
 # ---------------------------------------------------------------------------
 # 图形界面
 # ---------------------------------------------------------------------------
+
+def service_status(running, passed, connections):
+    if not running:
+        return "未启动", "err"
+    if passed is None:
+        return "自检中 · 当前连接 %d" % connections, "muted"
+    if passed:
+        return "服务运行中 · 当前连接 %d" % connections, "ok"
+    return "自检失败（仍在监听） · 当前连接 %d" % connections, "err"
+
 
 def main_gui(preset_user="", preset_password="", preset_dir=""):
     import tkinter as tk
@@ -466,7 +477,18 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
         except ValueError:
             return ftp_core.DEFAULT_PORT
 
+    session = None
+    passed = None
+    connections = 0
+
+    def refresh_status():
+        text, color = service_status(service.is_running, passed, connections)
+        status_var.set("● " + text)
+        status_label.configure(foreground=PALETTES[theme_name][color])
+
     def set_running(running):
+        refresh_status()
+
         def set_enabled(holders, enabled):
             """递归启用/禁用表单控件（holder 里还套了一层 Frame，只改直接子节点会漏）"""
             state = tk.NORMAL if enabled else tk.DISABLED
@@ -481,14 +503,10 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
                         pass
 
         if running:
-            status_var.set("● 服务运行中")
-            status_label.configure(foreground=PALETTES[theme_name]["ok"])
             start_button.configure(state=tk.DISABLED)
             stop_button.configure(state=tk.NORMAL)
             set_enabled((user_holder, pass_holder, port_holder, dir_holder), False)
         else:
-            status_var.set("● 未启动")
-            status_label.configure(foreground=PALETTES[theme_name]["err"])
             start_button.configure(state=tk.NORMAL)
             stop_button.configure(state=tk.DISABLED)
             set_enabled((user_holder, pass_holder, port_holder, dir_holder), True)
@@ -504,6 +522,7 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
         dir_box.configure(values=tuple(history[:10]))
 
     def start_service():
+        nonlocal session, passed, connections
         user = user_var.get().strip()
         password = pass_var.get()
         path = dir_var.get().strip()
@@ -523,18 +542,23 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
         remember_dir(path)
         ftp_core.save_config(user, password, port, path, list(dir_box.cget("values")), theme_name)
         refresh_card()
+        token = object()
+        session, passed, connections = token, None, 0
         set_running(True)
 
         # 启动后自动回环自检（避免「看起来启动了但连不上」）
         def selftest():
-            passed = ftp_core.run_selftest(user, password, port)
-            log_queue.put("[自检] %s" % ("通过（写入/列出/删除均正常）" if passed else "失败，请检查防火墙或杀毒软件"))
-            if not passed:
-                log_queue.put("[自检] 手机端若连不上：确认同一局域网、放行 python/本程序 的入站规则")
+            result = ftp_core.run_selftest(user, password, port)
+            log_queue.put(("SELFTEST", token, result))
+            if result and session is token:
+                for message in ftp_core.configure_firewall(port):
+                    log_queue.put(("FIREWALL", token, message))
 
         threading.Thread(target=selftest, daemon=True).start()
 
     def stop_service():
+        nonlocal session
+        session = None
         service.stop()
         set_running(False)
 
@@ -543,6 +567,7 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
 
     # ---------- 日志泵：服务线程 → 界面线程 ----------
     def pump_log_queue():
+        nonlocal passed, connections
         drained = 0
         while drained < 200:
             try:
@@ -551,10 +576,19 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
                 break
             drained += 1
             if isinstance(item, tuple) and item[0] == "CONN":
-                count = item[1]
-                status_var.set(
-                    "● 服务运行中 · 当前连接 %d" % count if service.is_running else "● 未启动"
-                )
+                connections = item[1]
+                refresh_status()
+                continue
+            if isinstance(item, tuple):
+                kind, token, value = item
+                if token is not session or not service.is_running:
+                    continue
+                if kind == "SELFTEST":
+                    passed = value
+                    refresh_status()
+                    log("[自检] " + ("本机读写、重命名、删除通过" if passed else "失败，请检查目录权限及服务日志"))
+                else:
+                    log(value)
                 continue
             log(item)
         root.after(150, pump_log_queue)
@@ -564,7 +598,7 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
             "退出", "FTP 服务正在运行，退出将停止服务。确定退出吗？"
         ):
             return
-        service.stop()
+        stop_service()
         if not service.is_running:
             # 退出前保存当前界面上的配置（含目录历史）
             try:
@@ -620,24 +654,22 @@ def main_gui(preset_user="", preset_password="", preset_dir=""):
 def main():
     attach_parent_console()
 
-    raw = sys.argv[1:]
-    flags = [a for a in raw if a.startswith("--")]
-    positional = [a for a in raw if not a.startswith("--")]
-    while len(positional) < 3:
-        positional.append("")
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--diagnose", action="store_true")
+    parser.add_argument("--backup-dir", default="")
+    parser.add_argument("--exit-after-selftest", action="store_true")
+    parser.add_argument("values", nargs="*")
+    args = parser.parse_args()
+    user, password, backup_dir = (args.values + [""] * 3)[:3]
+    user = user.strip()
+    backup_dir = (args.backup_dir or backup_dir).strip()
 
-    user = positional[0].strip()
-    password = positional[1]
-    backup_dir = positional[2].strip()
+    if args.diagnose:
+        if not args.backup_dir and len(args.values) == 1:
+            backup_dir = user
+        sys.exit(headless_diagnose(backup_dir, ftp_core.DEFAULT_PORT))
 
-    if "--diagnose" in flags:
-        diag_dir = ""
-        for a in raw:
-            if a.startswith("--backup-dir="):
-                diag_dir = a.split("=", 1)[1].strip()
-        sys.exit(headless_diagnose(diag_dir or backup_dir, ftp_core.DEFAULT_PORT))
-
-    if "--exit-after-selftest" in flags:
+    if args.exit_after_selftest:
         if not user:
             user = ftp_core.DEFAULT_USER
         if not password:

@@ -15,8 +15,13 @@ object ChecksumUtil {
      * 返回算出的 MD5；计算失败返回 null（不阻断备份主流程）。
      */
     suspend fun write(rootService: RemoteRootService, src: String): String? =
-        rootService.calculateMD5(src)?.also { md5 ->
-            rootService.writeText(md5, "$src.md5")
+        rootService.calculateMD5(src)?.takeIf { md5 ->
+            val temporary = "$src.md5.tmp-${java.util.UUID.randomUUID()}"
+            try {
+                rootService.writeText(md5, temporary) && rootService.renameTo(temporary, "$src.md5")
+            } finally {
+                rootService.deleteRecursively(temporary)
+            }
         }
 
     /**

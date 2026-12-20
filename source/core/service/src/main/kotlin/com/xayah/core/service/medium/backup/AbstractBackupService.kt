@@ -146,7 +146,7 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
         }
     }
 
-    protected open suspend fun onConfigSaved(path: String, archivesRelativeDir: String) {}
+    protected open suspend fun onConfigSaved(path: String, archivesRelativeDir: String): Boolean = true
     protected open suspend fun onItselfSaved(path: String, entity: ProcessingInfoEntity) {}
     protected open suspend fun onConfigsSaved(path: String, entity: ProcessingInfoEntity) {}
     protected open suspend fun clear() {}
@@ -271,13 +271,6 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
                     }
                     backup(m = m, r = restoreEntity, t = media, dstDir = dstDir, beforeCompress = beforeCompress)
 
-                    // 归档发生在压缩/上传之前：只要新包没成功，就把旧主版本搬回来，
-                    // 否则主记录（preserveId=0）会指向刚被搬空的目录，默认恢复不可用。
-                    if (media.isSuccess.not() && mLastArchive != null) {
-                        if (rollbackLastArchive()) log { "Rollback done for ${m.name}" }
-                        else log { "Rollback FAILED for ${m.name}; previous main backup is kept as archived version" }
-                    }
-
                     if (media.isSuccess) {
                         // Save config
                         m.extraInfo.lastBackupTime = DateUtil.getTimestamp()
@@ -288,11 +281,24 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
                             extraInfo = m.extraInfo.copy(existed = true, activated = false)
                         )
                         val configDst = PathUtil.getMediaRestoreConfigDst(dstDir = dstDir)
-                        mRootService.writeJson(data = restoreEntity, dst = configDst)
-                        onConfigSaved(path = configDst, archivesRelativeDir = m.archivesRelativeDir)
-                        mMediaDao.upsert(restoreEntity)
-                        mMediaDao.upsert(m)
-                        media.update(mediaEntity = m)
+                        val configSaved = mRootService.writeJson(data = restoreEntity, dst = configDst).isSuccess &&
+                            onConfigSaved(path = configDst, archivesRelativeDir = m.archivesRelativeDir)
+                        if (configSaved) {
+                            mMediaDao.upsert(restoreEntity)
+                            mMediaDao.upsert(m)
+                            media.update(mediaEntity = m)
+                        } else {
+                            media.update(state = OperationState.ERROR, log = log { "Failed to save or upload backup config: $configDst" })
+                        }
+                    }
+                    // 归档发生在压缩/上传之前：只要新包没成功，就把旧主版本搬回来，
+                    // 否则主记录（preserveId=0）会指向刚被搬空的目录，默认恢复不可用。
+                    if (media.isSuccess.not() && mLastArchive != null) {
+                        if (rollbackLastArchive()) log { "Rollback done for ${m.name}" }
+                        else log { "Rollback FAILED for ${m.name}; previous main backup is kept as archived version" }
+                    }
+
+                    if (media.isSuccess) {
                         mTaskEntity.update(successCount = mTaskEntity.successCount + 1)
                     } else {
                         mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)

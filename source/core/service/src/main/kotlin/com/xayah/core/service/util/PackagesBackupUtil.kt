@@ -431,7 +431,7 @@ class PackagesBackupUtil @Inject constructor(
                             isSuccess = result.isSuccess
                             out.addAll(result.out)
                         }
-                    commonBackupUtil.testArchive(src = dst, ct = ct).also { result ->
+                    if (isSuccess) commonBackupUtil.testArchive(src = dst, ct = ct).also { result ->
                         isSuccess = isSuccess && result.isSuccess
                         out.addAll(result.out)
                         if (result.isSuccess) {
@@ -558,19 +558,11 @@ class PackagesBackupUtil @Inject constructor(
                     if (StorageLimit.isTooLargeError(result.code, result.out)) {
                         out.add(log { context.getString(R.string.fat32_archive_aborted) })
                     }
-                    // GNU tar 非 0 退出码有两类，归档本身都可能已完整写出，故不在此处判失败，
-                    // 统一交给紧随其后的 testArchive 裁定（能被 tar -tf 完整列出即算成功）：
-                    //  1 = 读取期间源有变动（告警措辞有多种："file changed as we read it"、
-                    //      "File removed before we read it"、"file shrank" 等，全是打包窗口内源被 App
-                    //      自身改动的竞态），不逐条枚举文案（枚举必漏）；
-                    //  2 = 个别条目无法读取（实测媒体备份 DCIM 时 .tmfs 这类目录连 root 都 Permission denied）。
-                    // 归档真损坏（如磁盘写满）时 testArchive 会失败、最终仍判失败，不存在放行坏归档的风险。
-                    if (result.isSuccess.not()) {
-                        log { "tar exited with code ${result.code}; archive kept, verdict by testArchive." }
-                    }
+                    // Tar publishes readable warning archives and preserves the old file on failure.
+                    isSuccess = result.isSuccess
                     out.addAll(result.out)
                 }
-                commonBackupUtil.testArchive(src = dst, ct = ct).also { result ->
+                if (isSuccess) commonBackupUtil.testArchive(src = dst, ct = ct).also { result ->
                     isSuccess = isSuccess && result.isSuccess
                     out.addAll(result.out)
                     if (result.isSuccess) {
@@ -664,9 +656,7 @@ class PackagesBackupUtil @Inject constructor(
             }
         }
 
-        var uploadSuccess = false
         val uploadResult = cloudRepository.upload(client = client, src = src, dstDir = dstDir, onUploading = { read, total -> progress = read.toFloat() / total }).apply {
-            uploadSuccess = isSuccess
             flag = false
             t.updateInfo(dataType = dataType, state = if (isSuccess) OperationState.DONE else OperationState.ERROR, log = t.getLog(dataType) + "\n${outString}", content = "100%")
         }
@@ -679,12 +669,5 @@ class PackagesBackupUtil @Inject constructor(
             log { "Cloud upload failed: ${uploadResult.outString.take(500)}" }
         }
 
-        // md5 sidecar 跟随归档上传：云端恢复的完整性校验依赖它（本地打包时已写在归档旁）。
-        // 仅在归档上传成功后补传；sidecar 自身失败只记日志不阻断（恢复侧校验会退化为跳过并留下提示）
-        if (uploadSuccess) runCatching {
-            if (java.io.File("$src.md5").exists()) cloudRepository.upload(client = client, src = "$src.md5", dstDir = dstDir)
-        }.onFailure {
-            log { "Failed to upload md5 sidecar for $src: ${it.message}." }
-        }
     }
 }

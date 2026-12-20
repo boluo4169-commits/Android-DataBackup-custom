@@ -118,7 +118,7 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
     protected open val mIncrementalEnabled: Boolean = true
 
     abstract suspend fun backup(type: DataType, p: PackageEntity, r: PackageEntity?, t: TaskDetailPackageEntity, dstDir: String, ctx: IncrementalContext)
-    protected open suspend fun onConfigSaved(path: String, archivesRelativeDir: String) {}
+    protected open suspend fun onConfigSaved(path: String, archivesRelativeDir: String): Boolean = true
     protected open suspend fun onItselfSaved(path: String, entity: ProcessingInfoEntity) {}
     protected open suspend fun onConfigsSaved(path: String, entity: ProcessingInfoEntity) {}
     protected open suspend fun onIconsSaved(path: String, entity: ProcessingInfoEntity) {}
@@ -306,11 +306,17 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                             extraInfo = p.extraInfo.copy(activated = false)
                         )
                         val configDst = PathUtil.getPackageRestoreConfigDst(dstDir = dstDir)
-                        mRootService.writeJson(data = restoreEntity, dst = configDst)
-                        onConfigSaved(path = configDst, archivesRelativeDir = resolveArchiveRelativeDir(p))
-                        mPackageDao.upsert(restoreEntity)
-                        mPackageDao.upsert(cleanP)
-                        pkg.update(packageEntity = cleanP)
+                        val configSaved = mRootService.writeJson(data = restoreEntity, dst = configDst).isSuccess &&
+                            onConfigSaved(path = configDst, archivesRelativeDir = resolveArchiveRelativeDir(p))
+                        if (configSaved) {
+                            mPackageDao.upsert(restoreEntity)
+                            mPackageDao.upsert(cleanP)
+                            pkg.update(packageEntity = cleanP)
+                        } else {
+                            pkg.update(dataType = DataType.PACKAGE_APK, state = OperationState.ERROR, log = log { "Failed to save or upload backup config: $configDst" })
+                        }
+                    }
+                    if (pkg.isSuccess) {
                         mTaskEntity.update(successCount = mTaskEntity.successCount + 1)
                     } else {
                         mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)

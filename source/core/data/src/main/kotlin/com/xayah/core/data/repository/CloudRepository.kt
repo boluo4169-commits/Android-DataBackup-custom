@@ -83,9 +83,10 @@ class CloudRepository @Inject constructor(
     /** 该归档在云端的分卷列表（按名字排序 == 按字节顺序）；无分卷返回空列表 */
     fun splitParts(client: CloudClient, src: String): List<String> = runCatching {
         val name = PathUtil.getFileName(src)
-        client.walkFileTree(PathUtil.getParentPath(src))
-            .map { it.pathString }
-            .filter { SplitUtil.isPartOf(PathUtil.getFileName(it), name) }
+        val directory = PathUtil.getParentPath(src)
+        client.listFiles(directory).files
+            .filter { SplitUtil.isPartOf(it.name, name) }
+            .map { "$directory/${it.name}" }
             .sorted()
     }.getOrDefault(emptyList())
 
@@ -116,42 +117,60 @@ class CloudRepository @Inject constructor(
         val srcBytes = File(src).length()
         var parts: List<String> = emptyList()
 
+        val checksum = File("$src.md5").takeIf { it.isFile }
         runCatching {
             if (splitBytes > 0 && srcBytes > splitBytes) {
                 val splitted = SplitUtil.split(src = src, bytes = splitBytes)
-                if (splitted.isSuccess.not()) throw IOException("Failed to split $src: ${splitted.outString}")
+                if (!splitted.isSuccess) throw IOException("Failed to split $src: ${splitted.outString}")
                 parts = SplitUtil.listParts(src)
-                if (parts.isEmpty()) throw IOException("Split produced no volumes for $src.")
-                log { "Split $srcBytes bytes into ${parts.size} volumes ($splitBytes bytes each)." }
-
-                var uploaded = 0L
-                parts.forEach { part ->
-                    val partName = PathUtil.getFileName(part)
-                    val partSize = File(part).length()
-                    // 断点续传：远端已有同名且大小一致的分卷直接跳过。上次传到第 47 片断掉，
-                    // 重跑只补剩下的 7 片，不再把前面 46 GB 重传一遍（2026-12-12 实测）。
-                    val remoteSize = runCatching { client.size("$dstDir/$partName") }.getOrDefault(-1L)
-                    if (partSize > 0L && remoteSize == partSize) {
-                        uploaded += partSize
-                        out.add(log { "Skip uploaded volume: $partName ($partSize bytes)" })
-                        onUploading(uploaded, srcBytes)
-                        return@forEach
-                    }
-                    uploadWithRetry(
-                        client = client,
-                        src = part,
-                        dstDir = dstDir,
-                        onUploading = { read, _ -> onUploading(uploaded + read, srcBytes) },
-                        out = out,
-                    )
-                    uploaded += partSize
+                if (parts.isEmpty() || SplitUtil.totalBytes(parts) != srcBytes) {
+                    throw IOException("Split volumes do not match archive size: $src")
                 }
-                out.add(log { "Upload succeed (${parts.size} volumes)." })
-            } else {
-                uploadWithRetry(client = client, src = src, dstDir = dstDir, onUploading = onUploading, out = out)
-                out.add("Upload succeed.")
             }
+            val archives = parts.ifEmpty { listOf(src) }
+            val files = archives + listOfNotNull(checksum?.path)
+            CloudUploadTransaction.replace(
+                client = client,
+                directory = dstDir,
+                archiveName = srcFile.name,
+                names = files.map { File(it).name },
+                upload = { staging ->
+                    var uploaded = 0L
+                    val ready = mutableMapOf<String, String>()
+                    for (path in archives) {
+                        val file = File(path)
+                        val cached = if (parts.isEmpty()) null else "$dstDir/${SplitUtil.resumeName(file)}"
+                        if (cached != null && client.exists(cached) && client.size(cached) == file.length()) {
+                            ready[cached] = "$staging/${file.name}"
+                            uploaded += file.length()
+                            onUploading(uploaded, srcBytes)
+                            continue
+                        }
+                        uploadWithRetry(client, path, staging, { read, _ -> onUploading(uploaded + read, srcBytes) }, out)
+                        if (client.size("$staging/${File(path).name}") != File(path).length()) {
+                            throw IOException("Uploaded file size mismatch: $path")
+                        }
+                        if (cached != null) {
+                            // Only a completed transfer can acquire the content-specific name.
+                            if (client.exists(cached)) client.deleteFile(cached)
+                            client.renameTo("$staging/${file.name}", cached)
+                            ready[cached] = "$staging/${file.name}"
+                        }
+                        uploaded += file.length()
+                    }
+                    if (checksum != null) {
+                        uploadWithRetry(client, checksum.path, staging, { _, _ -> }, out)
+                        if (client.size("$staging/${checksum.name}") != checksum.length()) {
+                            throw IOException("Uploaded checksum size mismatch: ${checksum.name}")
+                        }
+                    }
+                    for ((cached, destination) in ready) client.renameTo(cached, destination)
+                },
+                onCleanupFailure = { message -> out.add(log { message }) },
+            )
+            out.add(log { "Upload published (${archives.size} file(s))." })
         }.onFailure {
+            if (it is CancellationException) throw it
             isSuccess = false
             val stringWriter = StringWriter()
             val printWriter = PrintWriter(stringWriter)
@@ -164,7 +183,7 @@ class CloudRepository @Inject constructor(
         // 既无法重试也无法排查，与注释「包已完整上传后」不符。
         // 清理动作本身与结果解耦：删不掉只是残留，不把业务判为失败。
         if (isSuccess) {
-            parts.forEach { part ->
+            (parts + listOfNotNull(checksum?.path)).forEach { part ->
                 rootService.deleteRecursively(part).also { result ->
                     if (result.not()) out.add(log { "Failed to delete $part." })
                 }
@@ -179,7 +198,7 @@ class CloudRepository @Inject constructor(
             rootService.mkdirs(retryDir)
             val stamp = System.currentTimeMillis()
             var kept = 0
-            (parts + listOf(src)).forEach { path ->
+            (parts + listOf(src) + listOfNotNull(checksum?.path)).forEach { path ->
                 val target = "$retryDir/${stamp}_${File(path).name}"
                 if (rootService.renameTo(path, target)) kept++
                 else out.add(log { "Failed to preserve $path under $retryDir" })
